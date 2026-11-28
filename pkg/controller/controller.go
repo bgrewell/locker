@@ -70,6 +70,7 @@ type StandardLockController struct {
 	now           Clock
 	sessions      SessionChecker
 	pollInterval  time.Duration
+	bootID        lock.BootIDSource
 
 	mu          sync.Mutex
 	lockfile    *lock.LockFile
@@ -82,11 +83,16 @@ type StandardLockController struct {
 
 	// wg tracks every background goroutine so Stop can wait for them.
 	wg sync.WaitGroup
+
+	// checkErrMu guards checkErrs, the last error reported by each session check, which keeps a persistent
+	// failure from logging a warning on every poll.
+	checkErrMu sync.Mutex
+	checkErrs  map[string]string
 }
 
 // NewLockController returns a LockController that stores its lockfile at configuration.LockFileLocation.
-// Optional dependencies are supplied as Options; by default it uses time.Now, NopSessionChecker and
-// DefaultPollInterval.
+// Optional dependencies are supplied as Options; by default it uses time.Now, NopSessionChecker,
+// DefaultPollInterval and lock.ReadBootID.
 func NewLockController(configuration *config.Configuration, log *zap.Logger, opts ...Option) LockController {
 	return newStandardLockController(configuration, log, opts...)
 }
@@ -101,6 +107,7 @@ func newStandardLockController(configuration *config.Configuration, log *zap.Log
 		now:           time.Now,
 		sessions:      NopSessionChecker{},
 		pollInterval:  DefaultPollInterval,
+		bootID:        lock.ReadBootID,
 	}
 	for _, opt := range opts {
 		opt(lc)
@@ -164,6 +171,10 @@ func (lc *StandardLockController) Stop() error {
 //
 // Before writing, the lockfile on disk is checked as well as the in-memory state, so a lock created outside the
 // controller is adopted and refused rather than overwritten.
+//
+// The lockfile's BootID is always set by the controller from its boot ID source, overriding any value in lf, so
+// session checks can tell a session of this boot from one with the same ID in a later boot. If the boot ID cannot
+// be read it is left empty and a warning is logged; such a lock is treated like one from an older version.
 func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 	if lf == nil {
 		return fmt.Errorf("%w: missing lockfile", ErrInvalidLock)
@@ -188,10 +199,17 @@ func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 	}
 
 	next := cloneLockfile(lf)
+	next.BootID = ""
+	if id, err := lc.bootID(); err != nil {
+		lc.log.Warn("failed to read boot id; the lock will not be tied to this boot", zap.Error(err))
+	} else {
+		next.BootID = id
+	}
 	if err := next.WriteLockfile(lc.configuration.LockFileLocation); err != nil {
 		return fmt.Errorf("write lockfile: %w", err)
 	}
 	lc.lockfile = next
+	lc.log.Info("lock acquired", append([]zap.Field{zap.String("event", "lock")}, lockFields(next)...)...)
 	lc.startLoopsLocked()
 	return nil
 }
@@ -205,7 +223,42 @@ func (lc *StandardLockController) Unlock() error {
 	if !lc.lockedLocked() {
 		return ErrNotLocked
 	}
-	return lc.unlockLocked()
+	holder := lc.holderLocked()
+	if err := lc.unlockLocked(); err != nil {
+		return err
+	}
+	lc.log.Info("lock released", zap.String("event", "unlock"), zap.String("cause", "requested"),
+		zap.String("holder", holder))
+	return nil
+}
+
+// holderLocked returns the user holding the current lock, or UnknownHolder for an unreadable lockfile. The caller
+// must hold lc.mu.
+func (lc *StandardLockController) holderLocked() string {
+	if lc.lockfile != nil {
+		return lc.lockfile.User
+	}
+	return UnknownHolder
+}
+
+// lockFields returns the structured log fields describing lf.
+func lockFields(lf *lock.LockFile) []zap.Field {
+	fields := []zap.Field{
+		zap.String("holder", lf.User),
+		zap.Int("uid", lf.UID),
+		zap.String("reason", lf.Reason),
+		zap.String("session", lf.Session),
+		zap.String("tty", lf.TTY),
+		zap.Bool("unlock_on_exit", lf.UnlockOnExit),
+		zap.Duration("unlock_on_idle", lf.UnlockOnIdle),
+		zap.Strings("allowed_users", lf.AllowedUsers),
+		zap.Strings("allowed_groups", lf.AllowedGroups),
+		zap.String("boot_id", lf.BootID),
+	}
+	if !lf.UnlockTime.IsZero() {
+		fields = append(fields, zap.Time("unlock_time", lf.UnlockTime))
+	}
+	return fields
 }
 
 // Status returns the current lock status and a copy of the current lockfile. While the system is held by an
@@ -310,16 +363,16 @@ func (lc *StandardLockController) restoreLocked() error {
 
 	lc.lockfile = lf
 	if !lf.UnlockTime.IsZero() && !lc.now().Before(lf.UnlockTime) {
-		lc.log.Info("restored lock has expired; unlocking",
-			zap.String("user", lf.User), zap.Time("unlock_time", lf.UnlockTime))
 		err := lc.unlockLocked()
 		if err == nil {
+			lc.log.Info("lock released", zap.String("event", "auto_unlock"), zap.String("cause", "unlock time reached"),
+				zap.String("holder", lf.User), zap.Time("unlock_time", lf.UnlockTime))
 			return nil
 		}
 		// Keeps the lock and lets the processing loop retry, so memory and disk stay in agreement.
 		lc.log.Error("failed to unlock expired lock; retrying", zap.Error(err))
 	} else {
-		lc.log.Info("restored existing lock", zap.String("user", lf.User), zap.Int("uid", lf.UID))
+		lc.log.Info("restored existing lock", append([]zap.Field{zap.String("event", "restore")}, lockFields(lf)...)...)
 	}
 	lc.startLoopsLocked()
 	return nil
@@ -358,12 +411,22 @@ func (lc *StandardLockController) unlockLocked() error {
 	}
 	lc.lockfile = nil
 	lc.stopLoopsLocked()
+	lc.resetCheckErrs()
 	return nil
+}
+
+// resetCheckErrs forgets the session check failures reported for a previous lock, so the first failure for the
+// next lock is logged as a warning again.
+func (lc *StandardLockController) resetCheckErrs() {
+	lc.checkErrMu.Lock()
+	defer lc.checkErrMu.Unlock()
+	lc.checkErrs = nil
 }
 
 // startLoopsLocked replaces any running processing loop with one for the current lock. The caller must hold lc.mu.
 func (lc *StandardLockController) startLoopsLocked() {
 	lc.stopLoopsLocked()
+	lc.resetCheckErrs()
 	if lc.stopping {
 		// The daemon is shutting down; the lock is on disk and is resumed by the next Start.
 		return
@@ -447,15 +510,20 @@ func (lc *StandardLockController) evaluate(ctx context.Context, gen uint64) bool
 		return false
 	}
 
-	lc.log.Info("unlocking system", zap.String("reason", reason), zap.String("user", snapshot.User))
 	if err := lc.unlockLocked(); err != nil {
-		lc.log.Error("failed to unlock system; retrying", zap.String("reason", reason), zap.Error(err))
+		lc.log.Error("failed to unlock system; retrying", zap.String("cause", reason), zap.Error(err))
 		return false
 	}
+	lc.log.Info("lock released", zap.String("event", "auto_unlock"), zap.String("cause", reason),
+		zap.String("holder", snapshot.User), zap.String("session", snapshot.Session))
 	return true
 }
 
 // unlockReason returns why lf should be unlocked now, or an empty string if it should stay locked.
+//
+// A session check that fails never unlocks: the error is logged and the lock is kept, so a broken or unavailable
+// session checker fails closed. A failure is logged as a warning when it first occurs or changes, and at debug
+// level while it persists.
 func (lc *StandardLockController) unlockReason(ctx context.Context, lf lock.LockFile) string {
 	now := lc.now()
 
@@ -465,23 +533,50 @@ func (lc *StandardLockController) unlockReason(ctx context.Context, lf lock.Lock
 
 	if lf.UnlockOnIdle > 0 {
 		since, err := lc.sessions.IdleSince(ctx, lf)
-		if err != nil {
-			lc.log.Warn("failed to check session idle time", zap.String("session", lf.Session), zap.Error(err))
-		} else if !since.IsZero() && now.Sub(since) >= lf.UnlockOnIdle {
+		lc.reportCheck("idle", lf, err)
+		if err == nil && !since.IsZero() && now.Sub(since) >= lf.UnlockOnIdle {
 			return "idle time exceeded"
 		}
 	}
 
 	if lf.UnlockOnExit {
 		ended, err := lc.sessions.SessionEnded(ctx, lf)
-		if err != nil {
-			lc.log.Warn("failed to check session state", zap.String("session", lf.Session), zap.Error(err))
-		} else if ended {
+		lc.reportCheck("exit", lf, err)
+		if err == nil && ended {
 			return "session exited"
 		}
 	}
 
 	return ""
+}
+
+// reportCheck logs the outcome of the session check named kind for lf.
+func (lc *StandardLockController) reportCheck(kind string, lf lock.LockFile, err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+
+	lc.checkErrMu.Lock()
+	prev := lc.checkErrs[kind]
+	if lc.checkErrs == nil {
+		lc.checkErrs = map[string]string{}
+	}
+	lc.checkErrs[kind] = msg
+	lc.checkErrMu.Unlock()
+
+	switch {
+	case err == nil:
+		if prev != "" {
+			lc.log.Info("session check recovered", zap.String("check", kind), zap.String("session", lf.Session))
+		}
+	case msg != prev:
+		lc.log.Warn("session check failed; keeping the lock", zap.String("check", kind),
+			zap.String("holder", lf.User), zap.String("session", lf.Session), zap.Error(err))
+	default:
+		lc.log.Debug("session check still failing; keeping the lock", zap.String("check", kind),
+			zap.String("session", lf.Session), zap.Error(err))
+	}
 }
 
 // newWatcher returns a watcher on the lockfile's directory. The directory is watched rather than the file because
@@ -604,7 +699,7 @@ func lockfilesEqual(a, b *lock.LockFile) bool {
 		a.Session == b.Session && a.TTY == b.TTY && a.UnlockTime.Equal(b.UnlockTime) &&
 		a.UnlockOnExit == b.UnlockOnExit && a.UnlockOnIdle == b.UnlockOnIdle &&
 		slices.Equal(a.AllowedUsers, b.AllowedUsers) && slices.Equal(a.AllowedGroups, b.AllowedGroups) &&
-		a.LockedAt.Equal(b.LockedAt)
+		a.LockedAt.Equal(b.LockedAt) && a.BootID == b.BootID
 }
 
 // cloneLockfile returns a deep copy of lf so callers cannot mutate controller state.

@@ -1,7 +1,27 @@
+# Locker configuration, read by lockerd and the PAM module from /etc/locker/config.yaml.
+#
+# The file must be a regular file owned by root and not writable by group or others, in a directory with the same
+# ownership and mode rules. If it is missing the values below are used. If it is unreadable, untrusted or invalid
+# (including any unknown key) the values below are used and the problem is logged. Omitted keys keep the values
+# shown here.
 ---
+# Absolute path of the lockfile shared by lockerd and the PAM module. /var/lib survives reboots, so a lock does too.
 lock_file_location: "/var/lib/locker/locker.lock"
+
+# Minimum level lockerd logs at: debug, info, warn or error.
 log_level: "info"
-fail_open: true
+
+# What the PAM module does when the lockfile exists but cannot be read or is untrusted: false keeps the system
+# locked for everyone except bypass users and groups; true lets everyone in.
+fail_open: false
+
+# Address lockerd listens on and the locker CLI connects to.
 grpc_address: "localhost:5128"
-bypass_users: ['root']
-bypass_groups: ['admin']
+
+# Users who may always log in, even when the system is locked. root is always allowed in addition to this list,
+# even if the list is empty or null, so this setting can never lock root out.
+bypass_users: ["root"]
+
+# Groups whose members may always log in, even when the system is locked, so sudo, admin and wheel members are
+# never locked out by default. Groups that do not exist are ignored.
+bypass_groups: ["sudo", "admin", "wheel"]

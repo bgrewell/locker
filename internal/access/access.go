@@ -18,7 +18,7 @@ import (
 
 // DefaultLockFileLocation is the lockfile path used when the configuration
 // cannot be loaded or does not name one.
-const DefaultLockFileLocation = "/var/lib/locker/locker.lock"
+const DefaultLockFileLocation = config.DefaultLockFileLocation
 
 // LockStateUnavailableMessage is shown to users who are denied access because
 // the lock state could not be read. The underlying error is only logged.
@@ -127,23 +127,27 @@ func NewChecker(opts ...Option) *Checker {
 	return c
 }
 
-// fallbackConfig returns the configuration used when none can be loaded: the
-// lock is still enforced from the default lockfile, root always bypasses it,
-// and an unreadable lockfile denies everyone else.
+// fallbackConfig returns the configuration used when the loader returns
+// none: the secure defaults of config.Default, under which the lock is
+// enforced from the default lockfile, only root and members of the default
+// bypass groups bypass it, and an unreadable lockfile denies everyone else.
 func fallbackConfig() *config.Configuration {
-	return &config.Configuration{
-		LockFileLocation: DefaultLockFileLocation,
-		FailOpen:         false,
-		BypassUsers:      []string{"root"},
-	}
+	return config.Default()
 }
 
-// configuration loads the configuration, falling back to fallbackConfig when it
-// cannot be loaded.
+// configuration loads the configuration. A loader error is logged; the
+// configuration returned alongside it (secure defaults for
+// config.ReadConfiguration) is still used, and fallbackConfig is used when
+// there is none.
 func (c *Checker) configuration() *config.Configuration {
 	cfg, err := c.loadConfig()
-	if err != nil || cfg == nil {
+	if err != nil {
 		c.logf("failed to load configuration, using built-in defaults: %v", err)
+	}
+	if cfg == nil {
+		if err == nil {
+			c.logf("configuration loader returned no configuration, using built-in defaults")
+		}
 		return fallbackConfig()
 	}
 	if cfg.LockFileLocation == "" {
@@ -154,12 +158,17 @@ func (c *Checker) configuration() *config.Configuration {
 	return cfg
 }
 
+// RootUser is always allowed to log in, whatever the configuration says, so a
+// configuration with an empty or null bypass_users can never lock root out.
+const RootUser = "root"
+
 // CheckAccess determines whether username may log in. When the system is not
 // locked it returns true so that the normal authorisation process continues.
 // When it is locked it applies the access rules and, if access is denied,
 // returns a notice explaining why.
 //
-// Bypass users are checked first and need no lookups. Group membership is
+// RootUser is always approved, before the configuration is even loaded. Other
+// bypass users are checked next and need no lookups. Group membership is
 // only looked up once the lockfile shows an active lock or cannot be read, so
 // logins on an unlocked system never wait on NSS. Bypass users and bypass
 // group members are never denied by an unreadable lockfile; for everyone else
@@ -173,6 +182,12 @@ func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
 			approved, reason = false, LockStateUnavailableMessage
 		}
 	}()
+
+	// Root is checked before anything that can fail, block or be
+	// misconfigured.
+	if username == RootUser {
+		return true, ""
+	}
 
 	cfg := c.configuration()
 

@@ -8,6 +8,7 @@ require (
 	github.com/sirupsen/logrus v1.9.3
 	go.uber.org/fx v1.23.0
 	go.uber.org/zap v1.26.0
+	go.yaml.in/yaml/v3 v3.0.4
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )

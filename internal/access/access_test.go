@@ -84,6 +84,7 @@ func TestCheckAccess(t *testing.T) {
 	members := groups{
 		"admin":   {"carol"},
 		"testers": {"dave"},
+		"wheel":   {"wendy"},
 	}
 
 	expired := activeLock()
@@ -131,10 +132,19 @@ func TestCheckAccess(t *testing.T) {
 			cfg: &config.Configuration{LockFileLocation: "/x", BypassGroups: []string{"broken"}},
 			lf:  activeLock(), wantNotice: true, wantLog: "nss unavailable"},
 		{name: "config error falls back root bypass", user: "root", cfgErr: errors.New("bad config"),
-			lfErr: errCorrupt, wantApproved: true, wantLog: "bad config"},
+			lfErr: errCorrupt, wantApproved: true},
 		{name: "config error falls back fail closed", user: "eve", cfgErr: errors.New("bad config"),
-			lfErr: errCorrupt, wantReason: LockStateUnavailableMessage},
+			lfErr: errCorrupt, wantReason: LockStateUnavailableMessage, wantLog: "bad config"},
 		{name: "nil config falls back", user: "eve", lf: activeLock(), wantNotice: true, wantLog: "built-in defaults"},
+		{name: "nil config falls back to default bypass groups", user: "wendy", lf: activeLock(), wantApproved: true},
+		{name: "config error with defaults uses them", user: "wendy", cfg: config.Default(),
+			cfgErr: errors.New("untrusted configuration file"), lf: activeLock(), wantApproved: true,
+			wantLog: "untrusted configuration file"},
+		{name: "config error with defaults fails closed", user: "eve", cfg: config.Default(),
+			cfgErr: errors.New("invalid configuration"), lfErr: errCorrupt, wantReason: LockStateUnavailableMessage},
+		{name: "nonexistent bypass group is not membership", user: "eve",
+			cfg: &config.Configuration{LockFileLocation: "/x", BypassGroups: []string{"no-such-group"}},
+			lf:  activeLock(), wantNotice: true},
 	}
 
 	for _, tt := range tests {

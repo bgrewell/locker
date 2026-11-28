@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -46,6 +45,29 @@ type LockFile struct {
 	AllowedUsers  []string      `json:"allowed_users,omitempty" yaml:"allowed_users,omitempty"`
 	AllowedGroups []string      `json:"allowed_groups,omitempty" yaml:"allowed_groups,omitempty"`
 	LockedAt      time.Time     `json:"locked_at,omitempty" yaml:"locked_at,omitempty"`
+	// BootID identifies the boot during which the lock was taken (see ReadBootID). logind session IDs restart at
+	// every boot, so a session recorded during another boot is never the same session. It is empty in lockfiles
+	// written before it was recorded.
+	BootID string `json:"boot_id,omitempty" yaml:"boot_id,omitempty"`
+}
+
+// BootIDPath is the kernel file holding the random ID of the current boot.
+const BootIDPath = "/proc/sys/kernel/random/boot_id"
+
+// BootIDSource returns the ID of the current boot.
+type BootIDSource func() (string, error)
+
+// ReadBootID returns the ID of the current boot from BootIDPath.
+func ReadBootID() (string, error) {
+	data, err := os.ReadFile(BootIDPath)
+	if err != nil {
+		return "", fmt.Errorf("read boot id: %w", err)
+	}
+	id := strings.TrimSpace(string(data))
+	if id == "" {
+		return "", errors.New("read boot id: empty")
+	}
+	return id, nil
 }
 
 // ReadLockfile reads a lockfile from disk and parses it into a LockFile struct.
@@ -60,27 +82,17 @@ type LockFile struct {
 // If the file does not exist the error from opening it is returned unwrapped, so callers can test it with
 // os.IsNotExist. If the file exists but cannot be decoded, the returned error wraps ErrCorruptLockfile.
 func ReadLockfile(path string, opts ...TrustOption) (*LockFile, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	f, reason, err := newTrustPolicy(opts).openTrusted(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("%w: %s is a symlink", ErrUntrustedLockfile, path)
-		}
 		return nil, err
+	}
+	if reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrUntrustedLockfile, reason)
 	}
 	defer func() {
 		_ = f.Close() // Read-only descriptor; a close error cannot lose data.
 	}()
 
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat lockfile: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file (%s)", ErrUntrustedLockfile, path, info.Mode().Type())
-	}
-	if reason := newTrustPolicy(opts).check(info); reason != "" {
-		return nil, fmt.Errorf("%w: %s: %s", ErrUntrustedLockfile, path, reason)
-	}
 	if err := CheckLockDir(filepath.Dir(path), opts...); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUntrustedLockfile, err)
 	}
