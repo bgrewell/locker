@@ -92,7 +92,9 @@ The CLI talks to `lockerd` over the unix socket `/run/locker/lockerd.sock`, whic
 | `locker unlock` | The lock holder and `root`; only `root` can clear an unreadable lockfile |
 | `locker status` | Anyone who can connect to the socket |
 
-Unlocking on logout (the default) and `--idle-time-unlock` need `locker lock` to run inside your own login session. From cron, a service or another user's session (for example under `sudo`), use `--no-auto-unlock` without `--idle-time-unlock`, optionally with `--time-unlock` or `--until`. If the `locker` group does not exist, lockerd logs a warning and only `root` can use the CLI.
+Unlocking on logout (the default) and `--idle-time-unlock` need a login session to watch. lockerd uses the session `locker lock` runs in. When it runs outside one (a GNOME or KDE terminal, tmux or screen under the user manager, `systemd-run --user`), lockerd uses your display session, or your only open session. `sudo locker lock` uses the session sudo was run from, even though it belongs to you rather than root. If no session can be determined (cron, a service, several open sessions with no display session, or `su` into another user's session), lock with `--no-auto-unlock` without `--idle-time-unlock`, optionally with `--time-unlock` or `--until`.
+
+If the `locker` group does not exist, lockerd logs a warning and only `root` can use the CLI. If the group cannot be looked up yet when lockerd starts (for example SSSD is not ready), lockerd serves a root-only socket, keeps retrying in the background, and opens the socket to the group once the group resolves.
 
 ```text
 Commands:
