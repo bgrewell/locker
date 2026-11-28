@@ -66,3 +66,13 @@ func WithPollInterval(d time.Duration) Option {
 		}
 	}
 }
+
+// WithBootIDSource sets the function that returns the current boot ID, which Lock records in the lockfile. A nil
+// function is ignored.
+func WithBootIDSource(f lock.BootIDSource) Option {
+	return func(lc *StandardLockController) {
+		if f != nil {
+			lc.bootID = f
+		}
+	}
+}

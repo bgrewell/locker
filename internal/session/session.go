@@ -34,18 +34,24 @@ const DefaultTimeout = 5 * time.Second
 // DefaultDevDir is the directory TTY names are resolved against.
 const DefaultDevDir = "/dev"
 
-// ErrSessionNotFound is returned (wrapped) by IdleSince when logind no longer knows the session.
+// ErrSessionNotFound is returned (wrapped) by IdleSince when logind no longer knows the session or the session was
+// recorded during an earlier boot.
 var ErrSessionNotFound = errors.New("session not found")
 
-// ErrInvalidSession is returned (wrapped) when the lockfile has no session ID or one that is not alphanumeric.
+// ErrInvalidSession is returned (wrapped) when the lockfile has no session ID or one that is not a numeric logind
+// session ID.
 var ErrInvalidSession = errors.New("invalid session id")
 
 // ErrInvalidTTY is returned (wrapped) when a TTY name does not refer to a device directly under the device
 // directory.
 var ErrInvalidTTY = errors.New("invalid tty")
 
-// sessionIDPattern matches logind session IDs, such as "3" or "c12".
-var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
+// sessionIDPattern matches logind session IDs, such as "3" or "c12". It deliberately rejects the names loginctl
+// resolves to other sessions, such as "self" and "auto".
+var sessionIDPattern = regexp.MustCompile(`^c?[0-9]{1,16}$`)
+
+// noSuchSessionName matches the D-Bus error name for a missing session as a whole token.
+var noSuchSessionName = regexp.MustCompile(`(^|[^A-Za-z0-9_.])org\.freedesktop\.login1\.NoSuchSession([^A-Za-z0-9_.]|$)`)
 
 // ttyPattern matches terminal names relative to /dev, such as "pts/3", "tty1" or "ttyS0".
 var ttyPattern = regexp.MustCompile(`^(pts/[0-9]{1,9}|tty[A-Za-z0-9]{1,16})$`)
@@ -83,6 +89,7 @@ type Checker struct {
 	loginctl string
 	devDir   string
 	timeout  time.Duration
+	bootID   lock.BootIDSource
 }
 
 // Option configures a Checker.
@@ -124,6 +131,15 @@ func WithDevDir(dir string) Option {
 	}
 }
 
+// WithBootIDSource sets the function that returns the current boot ID. A nil function is ignored.
+func WithBootIDSource(f lock.BootIDSource) Option {
+	return func(c *Checker) {
+		if f != nil {
+			c.bootID = f
+		}
+	}
+}
+
 // WithTimeout bounds each loginctl invocation. Non-positive values are ignored.
 func WithTimeout(d time.Duration) Option {
 	return func(c *Checker) {
@@ -134,7 +150,8 @@ func WithTimeout(d time.Duration) Option {
 }
 
 // New returns a Checker configured by opts. By default it runs DefaultLoginctl with ExecRunner, resolves TTYs
-// under DefaultDevDir with os.Lstat and bounds each invocation by DefaultTimeout.
+// under DefaultDevDir with os.Lstat, bounds each invocation by DefaultTimeout and reads the boot ID with
+// lock.ReadBootID.
 func New(opts ...Option) *Checker {
 	c := &Checker{
 		run:      ExecRunner,
@@ -142,6 +159,7 @@ func New(opts ...Option) *Checker {
 		loginctl: DefaultLoginctl,
 		devDir:   DefaultDevDir,
 		timeout:  DefaultTimeout,
+		bootID:   lock.ReadBootID,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -152,13 +170,15 @@ func New(opts ...Option) *Checker {
 }
 
 // ExecRunner runs a command directly, without a shell, with a minimal environment (PATH and LC_ALL=C, so error
-// messages are not translated).
+// messages are not translated). Once ctx is done, the process is killed and its output pipes are abandoned
+// after one second, so a child holding them open cannot block the caller.
 func ExecRunner(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
+	cmd.WaitDelay = time.Second
 	err = cmd.Run()
 	return out.Bytes(), errOut.Bytes(), err
 }
@@ -192,7 +212,7 @@ func (c *Checker) Query(ctx context.Context, id string) (Info, error) {
 	stdout, stderr, err := c.run(ctx, c.loginctl, args...)
 	if err != nil {
 		msg := strings.TrimSpace(string(stderr))
-		if isNoSession(msg) {
+		if isNoSession(msg, id) {
 			return Info{}, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 		}
 		if msg != "" {
@@ -203,9 +223,28 @@ func (c *Checker) Query(ctx context.Context, id string) (Info, error) {
 	return parseInfo(stdout)
 }
 
-// isNoSession reports whether a loginctl error message says the session does not exist.
-func isNoSession(msg string) bool {
-	return strings.Contains(msg, "No session") || strings.Contains(msg, "NoSuchSession")
+// isNoSession reports whether a loginctl error message says that session id does not exist: either logind's
+// exact "No session '<id>' known" message, or the D-Bus error name as a whole token. Bare substrings are not
+// enough, because part of the message may echo caller-supplied text.
+func isNoSession(msg, id string) bool {
+	return strings.Contains(msg, "No session '"+id+"' known") || noSuchSessionName.MatchString(msg)
+}
+
+// sameBoot returns an error wrapping ErrSessionNotFound if lf was recorded during another boot. A lockfile without
+// a boot ID (written by an older version) is assumed to belong to the current boot.
+func (c *Checker) sameBoot(lf lock.LockFile) error {
+	if lf.BootID == "" {
+		return nil
+	}
+	cur, err := c.bootID()
+	if err != nil {
+		return err
+	}
+	if cur != lf.BootID {
+		return fmt.Errorf("%w: session %s was recorded during boot %s, current boot is %s",
+			ErrSessionNotFound, lf.Session, lf.BootID, cur)
+	}
+	return nil
 }
 
 // parseInfo parses "Key=Value" lines printed by loginctl show-session.
@@ -247,11 +286,18 @@ func parseInfo(out []byte) (Info, error) {
 	return info, nil
 }
 
-// SessionEnded reports whether the session recorded in lf has ended: logind no longer knows it, or it is in the
-// "closing" state (the user has logged out, even if processes linger). Any other failure, including a missing or
+// SessionEnded reports whether the session recorded in lf has ended: it was recorded during an earlier boot (its
+// BootID differs from the current one), logind no longer knows it, or it is in the "closing" state (the user has
+// logged out, even if processes linger). Any other failure, including a missing or
 // malformed session ID, is returned as an error; the controller logs it and keeps the lock, so the check fails
 // closed.
 func (c *Checker) SessionEnded(ctx context.Context, lf lock.LockFile) (bool, error) {
+	if err := c.sameBoot(lf); err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
 	info, err := c.Query(ctx, lf.Session)
 	if err != nil {
 		if errors.Is(err, ErrSessionNotFound) {
@@ -274,8 +320,12 @@ func (c *Checker) SessionEnded(ctx context.Context, lf lock.LockFile) (bool, err
 //
 // A text session without a TTY is idle only if logind says so with a timestamp; otherwise it is reported as
 // active. Any failure, including a
-// session logind no longer knows (ErrSessionNotFound), is returned as an error and the controller keeps the lock.
+// session logind no longer knows or one recorded during an earlier boot (ErrSessionNotFound), is returned as an
+// error and the controller keeps the lock.
 func (c *Checker) IdleSince(ctx context.Context, lf lock.LockFile) (time.Time, error) {
+	if err := c.sameBoot(lf); err != nil {
+		return time.Time{}, err
+	}
 	info, err := c.Query(ctx, lf.Session)
 	if err != nil {
 		return time.Time{}, err

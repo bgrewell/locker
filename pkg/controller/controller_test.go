@@ -75,7 +75,7 @@ func newHarness(t *testing.T, opts ...Option) *harness {
 	}
 	path := filepath.Join(dir, "locker.lock")
 	cfg := &config.Configuration{LockFileLocation: path}
-	all := append([]Option{WithClock(clock.Now), WithPollInterval(time.Millisecond)}, opts...)
+	all := append([]Option{WithClock(clock.Now), WithPollInterval(time.Millisecond), WithBootIDSource(testBootID)}, opts...)
 	lc := newStandardLockController(cfg, nil, all...)
 	t.Cleanup(func() {
 		if err := lc.Stop(); err != nil {

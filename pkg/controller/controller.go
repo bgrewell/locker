@@ -70,6 +70,7 @@ type StandardLockController struct {
 	now           Clock
 	sessions      SessionChecker
 	pollInterval  time.Duration
+	bootID        lock.BootIDSource
 
 	mu          sync.Mutex
 	lockfile    *lock.LockFile
@@ -90,8 +91,8 @@ type StandardLockController struct {
 }
 
 // NewLockController returns a LockController that stores its lockfile at configuration.LockFileLocation.
-// Optional dependencies are supplied as Options; by default it uses time.Now, NopSessionChecker and
-// DefaultPollInterval.
+// Optional dependencies are supplied as Options; by default it uses time.Now, NopSessionChecker,
+// DefaultPollInterval and lock.ReadBootID.
 func NewLockController(configuration *config.Configuration, log *zap.Logger, opts ...Option) LockController {
 	return newStandardLockController(configuration, log, opts...)
 }
@@ -106,6 +107,7 @@ func newStandardLockController(configuration *config.Configuration, log *zap.Log
 		now:           time.Now,
 		sessions:      NopSessionChecker{},
 		pollInterval:  DefaultPollInterval,
+		bootID:        lock.ReadBootID,
 	}
 	for _, opt := range opts {
 		opt(lc)
@@ -169,6 +171,10 @@ func (lc *StandardLockController) Stop() error {
 //
 // Before writing, the lockfile on disk is checked as well as the in-memory state, so a lock created outside the
 // controller is adopted and refused rather than overwritten.
+//
+// The lockfile's BootID is always set by the controller from its boot ID source, overriding any value in lf, so
+// session checks can tell a session of this boot from one with the same ID in a later boot. If the boot ID cannot
+// be read it is left empty and a warning is logged; such a lock is treated like one from an older version.
 func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 	if lf == nil {
 		return fmt.Errorf("%w: missing lockfile", ErrInvalidLock)
@@ -193,6 +199,12 @@ func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 	}
 
 	next := cloneLockfile(lf)
+	next.BootID = ""
+	if id, err := lc.bootID(); err != nil {
+		lc.log.Warn("failed to read boot id; the lock will not be tied to this boot", zap.Error(err))
+	} else {
+		next.BootID = id
+	}
 	if err := next.WriteLockfile(lc.configuration.LockFileLocation); err != nil {
 		return fmt.Errorf("write lockfile: %w", err)
 	}
@@ -241,6 +253,7 @@ func lockFields(lf *lock.LockFile) []zap.Field {
 		zap.Duration("unlock_on_idle", lf.UnlockOnIdle),
 		zap.Strings("allowed_users", lf.AllowedUsers),
 		zap.Strings("allowed_groups", lf.AllowedGroups),
+		zap.String("boot_id", lf.BootID),
 	}
 	if !lf.UnlockTime.IsZero() {
 		fields = append(fields, zap.Time("unlock_time", lf.UnlockTime))
@@ -398,12 +411,22 @@ func (lc *StandardLockController) unlockLocked() error {
 	}
 	lc.lockfile = nil
 	lc.stopLoopsLocked()
+	lc.resetCheckErrs()
 	return nil
+}
+
+// resetCheckErrs forgets the session check failures reported for a previous lock, so the first failure for the
+// next lock is logged as a warning again.
+func (lc *StandardLockController) resetCheckErrs() {
+	lc.checkErrMu.Lock()
+	defer lc.checkErrMu.Unlock()
+	lc.checkErrs = nil
 }
 
 // startLoopsLocked replaces any running processing loop with one for the current lock. The caller must hold lc.mu.
 func (lc *StandardLockController) startLoopsLocked() {
 	lc.stopLoopsLocked()
+	lc.resetCheckErrs()
 	if lc.stopping {
 		// The daemon is shutting down; the lock is on disk and is resumed by the next Start.
 		return
@@ -676,7 +699,7 @@ func lockfilesEqual(a, b *lock.LockFile) bool {
 		a.Session == b.Session && a.TTY == b.TTY && a.UnlockTime.Equal(b.UnlockTime) &&
 		a.UnlockOnExit == b.UnlockOnExit && a.UnlockOnIdle == b.UnlockOnIdle &&
 		slices.Equal(a.AllowedUsers, b.AllowedUsers) && slices.Equal(a.AllowedGroups, b.AllowedGroups) &&
-		a.LockedAt.Equal(b.LockedAt)
+		a.LockedAt.Equal(b.LockedAt) && a.BootID == b.BootID
 }
 
 // cloneLockfile returns a deep copy of lf so callers cannot mutate controller state.

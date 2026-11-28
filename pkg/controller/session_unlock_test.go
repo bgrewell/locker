@@ -15,6 +15,9 @@ import (
 	"locker/internal/lock"
 )
 
+// testBootID is the boot ID source used by the test harnesses.
+func testBootID() (string, error) { return "test-boot", nil }
+
 // newObservedHarness is newHarness with a logger whose entries the test can inspect.
 func newObservedHarness(t *testing.T, opts ...Option) (*harness, *observer.ObservedLogs) {
 	t.Helper()
@@ -26,7 +29,7 @@ func newObservedHarness(t *testing.T, opts ...Option) (*harness, *observer.Obser
 	}
 	path := filepath.Join(dir, "locker.lock")
 	cfg := &config.Configuration{LockFileLocation: path}
-	all := append([]Option{WithClock(clock.Now), WithPollInterval(time.Millisecond)}, opts...)
+	all := append([]Option{WithClock(clock.Now), WithPollInterval(time.Millisecond), WithBootIDSource(testBootID)}, opts...)
 	lc := newStandardLockController(cfg, zap.New(core), all...)
 	t.Cleanup(func() {
 		if err := lc.Stop(); err != nil {
@@ -213,6 +216,93 @@ func TestLockUnlockLogLines(t *testing.T) {
 					t.Errorf("field %s = %v (%T), want %v", k, got[k], got[k], want)
 				}
 			}
+		})
+	}
+}
+
+func TestLockRecordsBootID(t *testing.T) {
+	tests := []struct {
+		name   string
+		source func() (string, error)
+		given  string
+		want   string
+	}{
+		{name: "recorded", source: func() (string, error) { return "boot-a", nil }, want: "boot-a"},
+		{name: "caller value overridden", source: func() (string, error) { return "boot-a", nil }, given: "forged", want: "boot-a"},
+		{name: "unreadable boot id left empty", source: func() (string, error) { return "", errors.New("no proc") },
+			given: "forged", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, logs := newObservedHarness(t, WithBootIDSource(tt.source))
+			if err := h.lc.Lock(&lock.LockFile{User: "alice", BootID: tt.given}); err != nil {
+				t.Fatalf("Lock() error = %v", err)
+			}
+			_, lf := h.status(t)
+			if lf.BootID != tt.want {
+				t.Errorf("Status() BootID = %q, want %q", lf.BootID, tt.want)
+			}
+			onDisk, err := lock.ReadLockfile(h.path)
+			if err != nil {
+				t.Fatalf("ReadLockfile() error = %v", err)
+			}
+			if onDisk.BootID != tt.want {
+				t.Errorf("lockfile BootID = %q, want %q", onDisk.BootID, tt.want)
+			}
+			if warned := logs.FilterMessage("failed to read boot id; the lock will not be tied to this boot").Len() == 1; warned != (tt.want == "") {
+				t.Errorf("boot id warning logged = %v, want %v", warned, tt.want == "")
+			}
+		})
+	}
+}
+
+func TestWithBootIDSourceNilIgnored(t *testing.T) {
+	lc := newStandardLockController(&config.Configuration{}, nil, WithBootIDSource(nil))
+	if lc.bootID == nil {
+		t.Error("WithBootIDSource(nil) cleared the boot ID source")
+	}
+}
+
+func TestCheckErrsResetBetweenLocks(t *testing.T) {
+	const warning = "session check failed; keeping the lock"
+	tests := []struct {
+		name    string
+		release func(t *testing.T, h *harness)
+	}{
+		{name: "manual unlock", release: func(t *testing.T, h *harness) {
+			if err := h.lc.Unlock(); err != nil {
+				t.Fatalf("Unlock() error = %v", err)
+			}
+		}},
+		{name: "external removal", release: func(t *testing.T, h *harness) {
+			if err := os.Remove(h.path); err != nil {
+				t.Fatalf("Remove() error = %v", err)
+			}
+			waitFor(t, "external unlock", func() bool {
+				st, _ := h.status(t)
+				return st == lock.StatusUnlocked
+			})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sessions := &fakeSessions{}
+			sessions.set(false, time.Time{}, errors.New("loginctl unavailable"))
+			h, logs := newObservedHarness(t, WithSessionChecker(sessions))
+			if err := h.lc.Start(); err != nil {
+				t.Fatalf("Start() error = %v", err)
+			}
+			if err := h.lc.Lock(&lock.LockFile{User: "alice", Session: "3", UnlockOnExit: true}); err != nil {
+				t.Fatalf("Lock() error = %v", err)
+			}
+			waitFor(t, "first warning", func() bool { return logs.FilterMessage(warning).Len() == 1 })
+
+			tt.release(t, h)
+			if err := h.lc.Lock(&lock.LockFile{User: "bob", Session: "4", UnlockOnExit: true}); err != nil {
+				t.Fatalf("Lock() error = %v", err)
+			}
+			// The same error for the new lock is a fresh failure and is warned about again.
+			waitFor(t, "warning for the new lock", func() bool { return logs.FilterMessage(warning).Len() == 2 })
 		})
 	}
 }

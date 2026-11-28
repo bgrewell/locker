@@ -68,14 +68,22 @@ func TestValidateSessionID(t *testing.T) {
 		{id: "3"},
 		{id: "c12"},
 		{id: "144465"},
-		{id: strings.Repeat("1", 64)},
+		{id: strings.Repeat("1", 16)},
+		{id: "c" + strings.Repeat("1", 16)},
 		{id: "", wantErr: true},
-		{id: strings.Repeat("1", 65), wantErr: true},
+		{id: "c", wantErr: true},
+		{id: strings.Repeat("1", 17), wantErr: true},
+		{id: "self", wantErr: true},
+		{id: "auto", wantErr: true},
+		{id: "NoSuchSession", wantErr: true},
+		{id: "C12", wantErr: true},
+		{id: "cc12", wantErr: true},
+		{id: "12c", wantErr: true},
+		{id: "abc", wantErr: true},
 		{id: "-p", wantErr: true},
 		{id: "3; rm -rf /", wantErr: true},
 		{id: "../3", wantErr: true},
 		{id: "3\n", wantErr: true},
-		{id: "self", wantErr: false}, // Alphanumeric, but only ever resolved within loginctl.
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%q", tt.id), func(t *testing.T) {
@@ -109,6 +117,19 @@ func TestSessionEnded(t *testing.T) {
 			err: errExit, want: true},
 		{name: "no such session dbus name", session: "3",
 			stderr: "Failed: org.freedesktop.login1.NoSuchSession", err: errExit, want: true},
+		{name: "no such session dbus name mid message", session: "3",
+			stderr: "Error org.freedesktop.login1.NoSuchSession: gone", err: errExit, want: true},
+		{name: "not-found message for another id", session: "3", stderr: "No session '4' known", err: errExit,
+			wantAnyErr: true},
+		{name: "bare no session substring", session: "3", stderr: "No session bus available", err: errExit,
+			wantAnyErr: true},
+		{name: "bare NoSuchSession substring", session: "3", stderr: "Unknown object NoSuchSession", err: errExit,
+			wantAnyErr: true},
+		{name: "dbus name with suffix", session: "3",
+			stderr: "org.freedesktop.login1.NoSuchSessionX", err: errExit, wantAnyErr: true},
+		{name: "self rejected", session: "self", wantErr: ErrInvalidSession, wantNoRun: true},
+		{name: "auto rejected", session: "auto", wantErr: ErrInvalidSession, wantNoRun: true},
+		{name: "NoSuchSession id rejected", session: "NoSuchSession", wantErr: ErrInvalidSession, wantNoRun: true},
 		{name: "other error", session: "3", stderr: "Failed to connect to bus: Permission denied", err: errExit,
 			wantAnyErr: true},
 		{name: "error without stderr", session: "3", err: context.DeadlineExceeded, wantAnyErr: true},
@@ -378,5 +399,87 @@ func TestExecRunner(t *testing.T) {
 				t.Errorf("ExecRunner() stdout = %q, want %q", stdout, tt.wantStdout)
 			}
 		})
+	}
+}
+
+func TestBootID(t *testing.T) {
+	const current = "0f8c46eb-3d7d-448b-adf5-96bfdc509a96"
+	const earlier = "11111111-2222-3333-4444-555555555555"
+	active := props("active", "tty", "pts/3", "no", time.Time{})
+	bootErr := errors.New("boot id unavailable")
+
+	tests := []struct {
+		name        string
+		lfBoot      string
+		source      func() (string, error)
+		wantEnded   bool
+		wantEndErr  bool
+		wantIdleErr error
+		wantIdleAny bool
+		wantRun     bool
+	}{
+		{name: "legacy lockfile without boot id", lfBoot: "",
+			source:  func() (string, error) { return "", bootErr },
+			wantRun: true},
+		{name: "same boot", lfBoot: current,
+			source:  func() (string, error) { return current, nil },
+			wantRun: true},
+		{name: "earlier boot", lfBoot: earlier,
+			source:    func() (string, error) { return current, nil },
+			wantEnded: true, wantIdleErr: ErrSessionNotFound},
+		{name: "boot id unreadable", lfBoot: current,
+			source:     func() (string, error) { return "", bootErr },
+			wantEndErr: true, wantIdleErr: bootErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fakeRunner{stdout: active}
+			dir := devDir(t, time.Now(), time.Now())
+			c := New(WithRunner(r.run), WithDevDir(dir), WithBootIDSource(tt.source))
+			lf := lock.LockFile{Session: "3", BootID: tt.lfBoot}
+
+			ended, err := c.SessionEnded(context.Background(), lf)
+			if (err != nil) != tt.wantEndErr {
+				t.Fatalf("SessionEnded() error = %v, wantErr %v", err, tt.wantEndErr)
+			}
+			if ended != tt.wantEnded {
+				t.Errorf("SessionEnded() = %v, want %v", ended, tt.wantEnded)
+			}
+
+			_, err = c.IdleSince(context.Background(), lf)
+			switch {
+			case tt.wantIdleErr != nil:
+				if !errors.Is(err, tt.wantIdleErr) {
+					t.Errorf("IdleSince() error = %v, want %v", err, tt.wantIdleErr)
+				}
+			case err != nil:
+				t.Errorf("IdleSince() error = %v, want nil", err)
+			}
+
+			if ran := len(r.calls) > 0; ran != tt.wantRun {
+				t.Errorf("loginctl ran = %v, want %v", ran, tt.wantRun)
+			}
+		})
+	}
+}
+
+func TestWithBootIDSourceNilIgnored(t *testing.T) {
+	if c := New(WithBootIDSource(nil)); c.bootID == nil {
+		t.Error("New(WithBootIDSource(nil)) left no boot ID source")
+	}
+}
+
+func TestExecRunnerWaitDelay(t *testing.T) {
+	// A child that leaves a grandchild holding stdout open must not block past the context deadline plus the
+	// wait delay.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err := ExecRunner(ctx, "sh", "-c", "sleep 5 & sleep 5")
+	if err == nil {
+		t.Fatal("ExecRunner() error = nil, want an error")
+	}
+	if d := time.Since(start); d > 4*time.Second {
+		t.Errorf("ExecRunner() returned after %v, want about 1s", d)
 	}
 }
