@@ -34,8 +34,8 @@
   node: target
   type: execute
   options:
-    command: "locker status | od -An -c | grep -c '033' || true"
-    evaluate: { match: "0" }
+    command: "locker status > /tmp/t-notice-plain.out; echo \"rc=$?\"; test -s /tmp/t-notice-plain.out && echo nonempty; od -An -c /tmp/t-notice-plain.out | grep -c '033' || true"
+    evaluate: { regex: "^rc=1\nnonempty\n0\n?$" }
 
 - name: "notice: bob is denied cleanly"
   node: target
@@ -97,8 +97,8 @@
   node: target
   type: execute
   options:
-    command: "locker status > /tmp/t-notice-status.out; echo \"rc=$?\"; od -An -c /tmp/t-notice-status.out | grep -c '033' || true"
-    evaluate: { match: "rc=1\n0" }
+    command: "locker status > /tmp/t-notice-status.out; echo \"rc=$?\"; test -s /tmp/t-notice-status.out && echo nonempty; od -An -c /tmp/t-notice-status.out | grep -c '033' || true"
+    evaluate: { regex: "^rc=1\nnonempty\n0\n?$" }
 
 - name: "notice: an allowed user's warning is a well-formed box too"
   node: target
@@ -115,9 +115,12 @@
   node: target
   type: execute
   options:
-    command: "systemctl is-active ssh.socket ssh.service | head -n 2; journalctl -u ssh -u ssh.socket --no-pager | grep -Eic 'segfault|signal 11|signal 6|core dump|SIGSEGV|SIGABRT' || true"
+    command: >-
+      printf 'socket=%s\n' "$(systemctl is-active ssh.socket)";
+      printf 'journal=%s\n' "$(journalctl -u ssh -u ssh.socket --no-pager -q | wc -l)";
+      printf 'crashes=%s\n' "$(journalctl -u ssh -u ssh.socket --no-pager -q | grep -Eic 'segfault|signal 11|signal 6|core dump|SIGSEGV|SIGABRT' || true)"
     evaluate:
-      regex: "(?s)active.*\n0\n$"
+      regex: "^socket=active\njournal=[1-9][0-9]*\ncrashes=0\n?$"
 
 - name: "notice: root clears the hostile lockfile"
   node: target
