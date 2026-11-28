@@ -1,0 +1,261 @@
+# 5. Automatic unlocking. lockerd checks the unlock conditions every second,
+# so every wait polls with retry instead of sleeping.
+
+# Timed: -t 20s.
+- name: "auto: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "auto: alice locks with -t 20s"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -t 20s -r timed'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      regex: "Auto-unlocks at [0-9:]+ \\(in 20s\\)\\."
+
+- name: "auto: the timed lock is reported with its remaining time"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      left: { jsonpath: "$.unlock_in_seconds" }
+    evaluate:
+      exit_code: 1
+      left: { gt: 0, le: 20 }
+
+- name: "auto: bob is denied while the timed lock holds"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "Unlocks at:"
+
+- name: "auto: the timed lock is released after 20s"
+  node: target
+  type: execute
+  retry: { timeout: 45, interval: 1 }
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }
+
+- name: "auto: bob can log in after the timed unlock"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "auto: lockerd logged the timed unlock"
+  node: target
+  type: execute
+  options:
+    command: "journalctl -u lockerd --no-pager -n 100 -o cat"
+    evaluate:
+      regex: "lock released.*\"cause\": \"unlock time reached\".*\"holder\": \"alice\""
+
+# --until with a wall-clock time. HH:MM means the next occurrence, so a time
+# two minutes ahead must unlock in 60 to 180 seconds; the lock is checked and
+# then released rather than waited out.
+- name: "auto: --until HH:MM sets the unlock time to that minute"
+  node: target
+  type: execute
+  options:
+    command: >-
+      at="$(date -d '+2 min' +%H:%M)";
+      t-ssh alice "locker lock --no-auto-unlock --until $at -r until-hhmm" >/dev/null || exit 1;
+      json="$(locker status --json)";
+      unlock_at="$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["unlock_at"])')";
+      left="$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["unlock_in_seconds"])')";
+      echo "until=$at unlock_at=$unlock_at left=$left";
+      case "$unlock_at" in *"T$at:00"*) ;; *) echo "FAIL: unlock_at does not match $at"; exit 1 ;; esac;
+      [ "$left" -ge 55 ] && [ "$left" -le 180 ] || { echo "FAIL: $left seconds left"; exit 1; };
+      locker unlock >/dev/null && echo ok
+    timeout: 60
+    evaluate: { exit_code: 0, contains: ok }
+
+- name: "auto: --until with an RFC 3339 time 15s ahead locks"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice \"locker lock --no-auto-unlock --until $(date -d '+15 sec' --iso-8601=seconds) -r until-rfc3339\""
+    timeout: 60
+    evaluate: { exit_code: 0, contains: "System locked." }
+
+- name: "auto: the --until lock is released at that time"
+  node: target
+  type: execute
+  retry: { timeout: 45, interval: 1 }
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }
+
+# Logout: the default auto-unlock follows the holder's login session.
+- name: "auto: alice locks inside a held login session"
+  node: target
+  type: execute
+  options:
+    command: "t-session start logout alice 'locker lock -r logout-test'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "Auto-unlocks when you log out."
+
+- name: "auto: the lock records alice's session and terminal"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      user: { jsonpath: "$.user" }
+      on_exit: { jsonpath: "$.unlock_on_exit" }
+      session: { jsonpath: "$.session_id" }
+      tty: { jsonpath: "$.tty" }
+    evaluate:
+      exit_code: 1
+      user: { eq: alice }
+      on_exit: { eq: "true" }
+      session: { ne: "" }
+      tty: { ne: "" }
+
+- name: "auto: the lock holds while the session stays open"
+  node: target
+  type: execute
+  options:
+    command: "sleep 3; locker status"
+    timeout: 30
+    evaluate: { exit_code: 1 }
+
+- name: "auto: alice's session is killed"
+  node: target
+  type: execute
+  options:
+    command: "t-session stop logout"
+    timeout: 30
+    evaluate: { exit_code: 0 }
+
+- name: "auto: the lock is released when the session ends"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }
+
+- name: "auto: lockerd logged the logout unlock"
+  node: target
+  type: execute
+  options:
+    command: "journalctl -u lockerd --no-pager -n 100 -o cat"
+    evaluate:
+      regex: "lock released.*\"cause\": \"session exited\".*\"holder\": \"alice\""
+
+# Idle: -i 15s in a session whose terminal gets no input or output.
+- name: "auto: reset before the idle test"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "auto: alice locks with -i 15s inside a held session"
+  node: target
+  type: execute
+  options:
+    command: "t-session start idle alice 'locker lock -i 15s -r idle-test'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "after 15s of inactivity"
+
+- name: "auto: the idle lock is reported with its idle limit"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      idle: { jsonpath: "$.unlock_after_idle_seconds" }
+    evaluate:
+      exit_code: 1
+      idle: { eq: 15 }
+
+- name: "auto: the idle lock is released once the session has been idle for 15s"
+  node: target
+  type: execute
+  retry: { timeout: 60, interval: 1 }
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }
+
+- name: "auto: the idle unlock happened while the session was still open"
+  node: target
+  type: execute
+  options:
+    command: "kill -0 \"$(cat /run/t-session/idle.pid)\" && journalctl -u lockerd --no-pager -n 100 -o cat"
+    evaluate:
+      exit_code: 0
+      regex: "lock released.*\"cause\": \"idle time exceeded\".*\"holder\": \"alice\""
+
+- name: "auto: the idle session is closed"
+  node: target
+  type: execute
+  options:
+    command: "t-session stop idle"
+    timeout: 30
+    evaluate: { exit_code: 0 }
+
+# --no-auto-unlock: the lock outlives the holder's session.
+- name: "auto: alice locks with --no-auto-unlock inside a held session"
+  node: target
+  type: execute
+  options:
+    command: "t-session start keep alice 'locker lock --no-auto-unlock -r keep'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "It stays locked until you run 'locker unlock'."
+
+- name: "auto: alice's session is killed"
+  node: target
+  type: execute
+  options:
+    command: "t-session stop keep"
+    timeout: 30
+    evaluate: { exit_code: 0 }
+
+- name: "auto: alice has no login session left"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "loginctl list-sessions --no-legend | awk '$3 == \"alice\" && $6 != \"closing\"' | wc -l"
+    evaluate: { match: "0" }
+
+- name: "auto: the --no-auto-unlock lock survives the logout"
+  node: target
+  type: execute
+  options:
+    command: "sleep 3; locker status --json"
+    timeout: 30
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "alice" }
+
+- name: "auto: root releases the surviving lock"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock"
+    evaluate: { exit_code: 0 }

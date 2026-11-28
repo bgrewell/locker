@@ -1,0 +1,52 @@
+# Test accounts. Every account, root included, has the password in
+# /etc/locker-e2e/password.
+#   alice, tom  members of locker: may lock
+#   bob, carol  no special groups
+#   sam         member of sudo: a default bypass group
+#   dave        member of devs: used for -g/--groups-allowed
+# The locker group is created here so alice and tom can be added before the
+# installer runs; the installer must accept an existing group.
+- name: create test groups and users
+  node: target
+  step:
+    type: execute
+    options:
+      command: >-
+        set -e;
+        pw="$(cat /etc/locker-e2e/password)";
+        getent group locker >/dev/null || groupadd --system locker;
+        getent group devs >/dev/null || groupadd devs;
+        for u in alice tom bob carol sam dave; do
+        id "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u";
+        done;
+        printf '%s\n' alice tom bob carol sam dave root | sed "s/\$/:$pw/" | chpasswd;
+        usermod -aG locker alice; usermod -aG locker tom;
+        usermod -aG sudo sam; usermod -aG devs dave;
+        id alice tom bob carol sam dave
+      timeout: 60
+
+# The cloud image disables password logins in 60-cloudimg-settings.conf; the
+# drop-in sorts first, and sshd uses the first value it reads for each option.
+- name: allow password and root logins over ssh
+  node: target
+  step:
+    type: execute
+    options:
+      command: >-
+        set -e;
+        rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf;
+        printf '%s\n' 'PasswordAuthentication yes' 'KbdInteractiveAuthentication no'
+        'PermitRootLogin yes' 'UsePAM yes' 'MaxStartups 100:30:200'
+        > /etc/ssh/sshd_config.d/00-locker-e2e.conf;
+        mkdir -p /run/sshd; sshd -t;
+        systemctl restart ssh
+      timeout: 60
+
+- name: wait for password ssh logins to work
+  node: target
+  step:
+    type: wait_for
+    options:
+      command: "t-ssh root true"
+      timeout: 60
+      interval: 2

@@ -1,0 +1,206 @@
+# 3. Authorization: who may lock, unlock and read the status over the socket.
+- name: "authz: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "authz: bob (not in locker) cannot lock: exit 5 naming the locker group"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob 'locker lock --no-auto-unlock' 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 5
+      contains: "'locker' group"
+
+- name: "authz: bob's refused lock left the system unlocked"
+  node: target
+  type: execute
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }
+
+# tom and bob are allowed in, so they can log in to try the CLI.
+- name: "authz: alice (in locker) locks, letting tom and bob log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -u tom,bob -r \"authz test\"'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "System locked."
+
+- name: "authz: status exits 1 and shows alice as the holder"
+  node: target
+  type: execute
+  options:
+    command: "locker status"
+    evaluate:
+      exit_code: 1
+      regex: "(?m)^  Held by: +alice \\(uid [0-9]+\\)"
+
+- name: "authz: status --json shows alice and the reason"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      state: { jsonpath: "$.state" }
+      user: { jsonpath: "$.user" }
+      reason: { jsonpath: "$.reason" }
+      on_exit: { jsonpath: "$.unlock_on_exit" }
+    evaluate:
+      exit_code: 1
+      state: { eq: locked }
+      user: { eq: alice }
+      reason: { eq: "authz test" }
+      on_exit: { eq: "false" }
+
+- name: "authz: status --json lists the allowed users"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json | python3 -c 'import json,sys; print(\",\".join(json.load(sys.stdin)[\"allowed_users\"]))'"
+    evaluate: { exit_code: 0, match: "tom,bob" }
+
+- name: "authz: tom cannot unlock alice's lock: exit 5"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh tom 'locker unlock' 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 5
+      contains: "held by alice"
+
+- name: "authz: bob cannot unlock either: he cannot even connect, exit 5"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob 'locker unlock' 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 5
+      contains: "permission denied"
+
+- name: "authz: bob cannot read the status (no socket access): exit 5"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob 'locker status' 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 5
+
+- name: "authz: tom cannot take a second lock: exit 3, already locked"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh tom 'locker lock --no-auto-unlock' 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 3
+      contains: "already locked"
+
+- name: "authz: the refused attempts left alice's lock in place"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "alice" }
+
+- name: "authz: root can unlock anyone's lock"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock"
+    evaluate:
+      exit_code: 0
+      contains: "System unlocked."
+
+- name: "authz: unlocking when not locked fails with exit 3"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock 2>&1"
+    evaluate:
+      exit_code: 3
+      contains: "not locked"
+
+- name: "authz: the holder can release her own lock"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock && locker unlock'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "System unlocked."
+
+- name: "authz: sudo locker lock by sam (sudo, not locker) locks as root"
+  node: target
+  type: execute
+  options:
+    command: >-
+      pw="$(cat /etc/locker-e2e/password)";
+      t-ssh sam "echo '$pw' | sudo -S -p '' locker lock --no-auto-unlock -r via-sudo"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "System locked."
+
+- name: "authz: the sudo lock is held by root"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      user: { jsonpath: "$.user" }
+      uid: { jsonpath: "$.uid" }
+      reason: { jsonpath: "$.reason" }
+    evaluate:
+      exit_code: 1
+      user: { eq: root }
+      uid: { eq: 0 }
+      reason: { eq: via-sudo }
+
+- name: "authz: root unlocks the sudo lock"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock"
+    evaluate: { exit_code: 0 }
+
+# Root may use the session sudo was run from, so a plain "sudo locker lock"
+# (auto-unlock on logout, the default) works and ends with sam's session.
+- name: "authz: sudo locker lock with auto-unlock uses sam's session"
+  node: target
+  type: execute
+  options:
+    command: >-
+      pw="$(cat /etc/locker-e2e/password)";
+      t-ssh sam "echo '$pw' | sudo -S -p '' locker lock -r sudo-session >&2 && echo '$pw' | sudo -S -p '' locker status --json"
+    timeout: 60
+    extract:
+      user: { jsonpath: "$.user" }
+      on_exit: { jsonpath: "$.unlock_on_exit" }
+    evaluate:
+      exit_code: 1
+      stderr_contains: "System locked."
+      user: { eq: root }
+      on_exit: { eq: "true" }
+
+- name: "authz: the sudo lock is released when sam's session ends"
+  node: target
+  type: execute
+  retry: { timeout: 30, interval: 1 }
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }

@@ -1,0 +1,438 @@
+# 6. Recovery: daemon restarts and outages, and lockfiles that cannot be
+# trusted. The PAM module reads the lockfile itself, so enforcement must not
+# depend on lockerd running.
+
+# lockerd restart while locked.
+- name: "recovery: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "recovery: alice locks for 10m"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -t 10m -r recovery'"
+    timeout: 60
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: lockerd restarts while locked"
+  node: target
+  type: execute
+  options:
+    command: "systemctl restart lockerd && systemctl is-active lockerd"
+    timeout: 60
+    evaluate: { exit_code: 0, match: active }
+
+- name: "recovery: the lock is restored after the restart"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "locker status --json"
+    extract:
+      user: { jsonpath: "$.user" }
+      reason: { jsonpath: "$.reason" }
+    evaluate:
+      exit_code: 1
+      user: { eq: alice }
+      reason: { eq: recovery }
+
+- name: "recovery: lockerd logged the restore"
+  node: target
+  type: execute
+  options:
+    command: "journalctl -u lockerd --no-pager -n 50 -o cat"
+    evaluate:
+      regex: "restored existing lock.*\"holder\": \"alice\""
+
+- name: "recovery: bob is still denied after the restart"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "Locked by: alice" }
+
+# lockerd stopped while locked.
+- name: "recovery: lockerd is stopped"
+  node: target
+  type: execute
+  options:
+    command: "systemctl stop lockerd; systemctl is-active lockerd"
+    timeout: 60
+    evaluate: { match: inactive }
+
+- name: "recovery: locker status exits 4 when lockerd is unreachable"
+  node: target
+  type: execute
+  options:
+    command: "locker status 2>&1"
+    evaluate:
+      exit_code: 4
+      contains: "cannot reach lockerd"
+
+- name: "recovery: the lock is still enforced without lockerd, and quickly"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "Locked by: alice"
+      max_duration: 10
+
+- name: "recovery: root can log in without lockerd, and quickly"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh root whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: root, max_duration: 10 }
+
+- name: "recovery: sam (bypass group) can log in without lockerd"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh sam whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: sam, max_duration: 10 }
+
+- name: "recovery: lockerd starts again and still holds alice's lock"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "systemctl start lockerd; locker status --json"
+    timeout: 30
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "alice" }
+
+- name: "recovery: root unlocks"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock"
+    evaluate: { exit_code: 0 }
+
+# An expired timed lock counts as unlocked even while lockerd is stopped.
+- name: "recovery: alice locks with -t 8s"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -t 8s -r expiring'"
+    timeout: 60
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: lockerd is stopped before the lock expires"
+  node: target
+  type: execute
+  options:
+    command: "systemctl stop lockerd; systemctl is-active lockerd; test -f /var/lib/locker/locker.lock && echo lockfile-present"
+    timeout: 60
+    evaluate: { contains: "inactive\nlockfile-present" }
+
+- name: "recovery: bob is allowed once the lock expires, with lockerd still stopped"
+  node: target
+  type: execute
+  retry: { timeout: 30, interval: 1 }
+  options:
+    command: "systemctl is-active --quiet lockerd && exit 99; test -f /var/lib/locker/locker.lock || exit 98; t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "recovery: lockerd starts and clears the expired lockfile"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "systemctl start lockerd; locker status && test ! -e /var/lib/locker/locker.lock && echo cleared"
+    timeout: 30
+    evaluate: { exit_code: 0, contains: cleared }
+
+# A corrupt lockfile (garbage, root-owned, 0644) with fail_open=false.
+- name: "recovery: a corrupt lockfile is written"
+  node: target
+  type: execute
+  options:
+    command: "printf 'this is not a lockfile {' | t-lockfile 0644"
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: corrupt lockfile: bob is denied with the unreadable notice"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "lock state could not be verified"
+
+- name: "recovery: corrupt lockfile: root can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh root whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: root }
+
+- name: "recovery: corrupt lockfile: sam (bypass group) can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh sam whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: sam }
+
+- name: "recovery: corrupt lockfile: status reports locked by an unknown holder"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      state: { jsonpath: "$.state" }
+      user: { jsonpath: "$.user" }
+    evaluate:
+      exit_code: 1
+      state: { eq: locked }
+      user: { eq: unknown }
+
+# alice is not a bypass user, so she cannot log in over ssh now; runuser gives
+# lockerd her peer credentials without a login.
+- name: "recovery: corrupt lockfile: a non-root locker member cannot clear it"
+  node: target
+  type: execute
+  options:
+    command: "runuser -u alice -- locker unlock 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 5, contains: "only root can clear it" }
+
+- name: "recovery: corrupt lockfile: root locker unlock clears it"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock && test ! -e /var/lib/locker/locker.lock && locker status"
+    evaluate: { exit_code: 0, contains: "not locked" }
+
+- name: "recovery: bob can log in after the corrupt lockfile is cleared"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+# An untrusted lockfile: valid content, but group-writable.
+- name: "recovery: a group-writable lockfile is written"
+  node: target
+  type: execute
+  options:
+    command: >-
+      printf '{"user":"alice","uid":%s,"reason":"forged","unlock_on_exit":false,"locked_at":"%s"}'
+      "$(id -u alice)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | t-lockfile 0664
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: group-writable lockfile: bob is denied as unreadable"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "lock state could not be verified"
+      not_contains: forged
+
+- name: "recovery: group-writable lockfile: root and sam can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh root whoami && t-ssh sam whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: "root\nsam" }
+
+- name: "recovery: group-writable lockfile: status reports an unknown holder"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "unknown" }
+
+- name: "recovery: group-writable lockfile: root locker unlock clears it"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock >/dev/null && test ! -e /var/lib/locker/locker.lock && t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+# An untrusted lockfile: valid content, but owned by another user.
+- name: "recovery: a lockfile owned by bob is written"
+  node: target
+  type: execute
+  options:
+    command: >-
+      printf '{"user":"bob","uid":%s,"reason":"forged","unlock_on_exit":false,"locked_at":"%s"}'
+      "$(id -u bob)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | t-lockfile 0644 bob
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: bob-owned lockfile: carol is denied as unreadable"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh carol true 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "lock state could not be verified"
+
+- name: "recovery: bob-owned lockfile: bob, the forged holder, is denied too"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "lock state could not be verified"
+
+- name: "recovery: bob-owned lockfile: root and sam can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh root whoami && t-ssh sam whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: "root\nsam" }
+
+- name: "recovery: bob-owned lockfile: status reports an unknown holder"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "unknown" }
+
+- name: "recovery: bob-owned lockfile: root locker unlock clears it"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock >/dev/null && test ! -e /var/lib/locker/locker.lock && t-ssh carol whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: carol }
+
+# A real lock whose file is made group-writable afterwards.
+- name: "recovery: alice locks and the lockfile is then made group-writable"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -r chmod' >/dev/null && chmod g+w /var/lib/locker/locker.lock && stat -c %a /var/lib/locker/locker.lock"
+    timeout: 60
+    evaluate: { exit_code: 0, match: "664" }
+
+- name: "recovery: tampered lockfile: bob is denied as unreadable"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "lock state could not be verified" }
+
+- name: "recovery: tampered lockfile: root locker unlock clears it"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock >/dev/null && test ! -e /var/lib/locker/locker.lock && t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+# Reboot: the lockfile lives in /var/lib and survives a reboot. A lock that
+# does not follow a session must come back. A lock tied to a login session of
+# the previous boot must be released, because that session cannot exist any
+# more (lockerd compares the boot_id recorded with the lock).
+- name: "recovery: alice locks with --no-auto-unlock before a reboot"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -r reboot-test'"
+    timeout: 60
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: the container reboots"
+  node: target
+  type: reboot
+  options:
+    mode: graceful
+    ready_command: "systemctl is-active --quiet lockerd && test -S /run/locker/lockerd.sock"
+    timeout: 300
+
+- name: "recovery: the --no-auto-unlock lock survives the reboot"
+  node: target
+  type: execute
+  retry: { timeout: 60, interval: 2 }
+  options:
+    command: "locker status --json"
+    extract:
+      user: { jsonpath: "$.user" }
+      reason: { jsonpath: "$.reason" }
+    evaluate:
+      exit_code: 1
+      user: { eq: alice }
+      reason: { eq: reboot-test }
+
+- name: "recovery: bob is denied after the reboot"
+  node: target
+  type: execute
+  retry: { timeout: 60, interval: 2 }
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "Locked by: alice" }
+
+- name: "recovery: root releases the lock that survived the reboot"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock"
+    evaluate: { exit_code: 0 }
+
+- name: "recovery: alice locks inside a held session before a reboot"
+  node: target
+  type: execute
+  options:
+    command: "t-session start boot alice 'locker lock -r session-reboot' >/dev/null && locker status --json"
+    timeout: 60
+    evaluate:
+      exit_code: 1
+      contains: "\"unlock_on_exit\": true"
+
+- name: "recovery: the container reboots with the session lock held"
+  node: target
+  type: reboot
+  options:
+    mode: graceful
+    ready_command: "systemctl is-active --quiet lockerd && test -S /run/locker/lockerd.sock"
+    timeout: 300
+
+- name: "recovery: the session lock from the previous boot is released"
+  node: target
+  type: execute
+  retry: { timeout: 60, interval: 2 }
+  options:
+    command: "locker status && test ! -e /var/lib/locker/locker.lock && echo released"
+    evaluate: { exit_code: 0, contains: released }
+
+- name: "recovery: lockerd released it because the session ended"
+  node: target
+  type: execute
+  options:
+    command: "journalctl -u lockerd -b --no-pager -o cat"
+    evaluate:
+      regex: "lock released.*\"cause\": \"session exited\".*\"holder\": \"alice\""

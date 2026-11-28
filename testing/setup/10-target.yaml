@@ -1,0 +1,46 @@
+- name: wait for the container to finish booting
+  node: target
+  step:
+    type: wait_for
+    options:
+      command: "systemctl is-system-running 2>/dev/null | grep -Eqx 'running|degraded'"
+      timeout: 180
+      interval: 2
+
+- name: push dist into the container
+  node: target
+  step:
+    type: file_push
+    options:
+      source: ../build/e2e/locker-dist.tar.gz
+      dest: /root/locker-dist.tar.gz
+      overwrite: true
+
+- name: unpack dist
+  node: target
+  step:
+    type: execute
+    options:
+      command: >-
+        rm -rf /root/locker-dist && mkdir -p /root/locker-dist &&
+        tar --no-same-owner -xzf /root/locker-dist.tar.gz -C /root/locker-dist &&
+        test -x /root/locker-dist/locker && test -x /root/locker-dist/scripts/install.sh
+      timeout: 60
+
+# cloud-init may still hold the apt lock right after boot, and the archive can
+# be briefly unreachable, so the install waits for the lock and retries.
+- name: install openssh-server, sshpass and python3
+  node: target
+  step:
+    type: execute
+    options:
+      command: >-
+        cloud-init status --wait >/dev/null 2>&1 || true;
+        export DEBIAN_FRONTEND=noninteractive;
+        for i in 1 2 3 4 5; do
+        apt-get -o DPkg::Lock::Timeout=120 update -q &&
+        apt-get -o DPkg::Lock::Timeout=120 install -y -q openssh-server sshpass python3 &&
+        exit 0;
+        echo "apt attempt $i failed; retrying" >&2; sleep 10;
+        done; exit 1
+      timeout: 900

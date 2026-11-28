@@ -1,0 +1,211 @@
+# 10. Uninstall and reinstall. This group runs last: it removes locker.
+- name: "uninstall: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "uninstall: alice locks before the uninstall"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -r uninstall-test'"
+    timeout: 60
+    evaluate: { exit_code: 0 }
+
+- name: "uninstall: uninstall.sh succeeds"
+  node: target
+  type: execute
+  options:
+    command: "/opt/locker/uninstall.sh 2>&1"
+    timeout: 120
+    evaluate:
+      exit_code: 0
+      contains: "locker has been uninstalled."
+
+- name: "uninstall: /etc/pam.d/sshd no longer loads pam_locker"
+  node: target
+  type: execute
+  options:
+    command: "grep -c pam_locker /etc/pam.d/sshd || true"
+    evaluate: { match: "0" }
+
+- name: "uninstall: no PAM file loads pam_locker"
+  node: target
+  type: execute
+  options:
+    command: "grep -l pam_locker.so /etc/pam.d/* | grep -v '\\.locker-backup\\.' || echo none"
+    evaluate: { match: none }
+
+- name: "uninstall: the service is gone"
+  node: target
+  type: execute
+  options:
+    command: "systemctl is-active lockerd; test ! -e /etc/systemd/system/lockerd.service && echo unit-removed; systemctl cat lockerd >/dev/null 2>&1 || echo unknown-to-systemd"
+    evaluate: { match: "inactive\nunit-removed\nunknown-to-systemd" }
+
+- name: "uninstall: binaries, wrappers and the PAM module are gone"
+  node: target
+  type: execute
+  options:
+    command: >-
+      for p in /opt/locker /usr/local/bin/locker /usr/local/bin/lock /usr/local/bin/unlock
+      /usr/lib/*/security/pam_locker.so /lib/*/security/pam_locker.so; do
+      if [ -e "$p" ] || [ -L "$p" ]; then echo "LEFT: $p"; fi; done; echo done
+    evaluate: { match: done }
+
+- name: "uninstall: config, state and the locker group are kept without --purge"
+  node: target
+  type: execute
+  options:
+    command: "test -f /etc/locker/config.yaml && test -d /var/lib/locker && getent group locker >/dev/null && echo kept"
+    evaluate: { exit_code: 0, match: kept }
+
+- name: "uninstall: bob can log in after the uninstall"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "uninstall: carol and root can log in after the uninstall"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh carol whoami && t-ssh root whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: "carol\nroot" }
+
+- name: "uninstall: running uninstall.sh again is safe"
+  node: target
+  type: execute
+  options:
+    command: "/root/locker-dist/scripts/uninstall.sh 2>&1"
+    timeout: 120
+    evaluate: { exit_code: 0, contains: "locker has been uninstalled." }
+
+# Reinstall over the kept config and state.
+- name: "reinstall: install.sh --from-dir succeeds"
+  node: target
+  type: execute
+  options:
+    command: "/root/locker-dist/scripts/install.sh --from-dir /root/locker-dist > /root/install-2.log 2>&1; rc=$?; tail -n 25 /root/install-2.log; exit $rc"
+    timeout: 180
+    evaluate:
+      exit_code: 0
+      contains: "Installation complete."
+
+- name: "reinstall: the existing config is kept"
+  node: target
+  type: execute
+  options:
+    command: "grep -F 'Kept existing /etc/locker/config.yaml' /root/install-2.log && cmp /etc/locker-e2e/config.yaml.orig /etc/locker/config.yaml && echo same"
+    evaluate: { exit_code: 0, contains: same }
+
+- name: "reinstall: /etc/pam.d/sshd has each line exactly once, account line first"
+  node: target
+  type: execute
+  options:
+    command: "t-pam-check"
+    evaluate: { exit_code: 0 }
+
+- name: "reinstall: lockerd is active"
+  node: target
+  type: service_status
+  options:
+    service: lockerd
+
+# The lockfile in the kept state directory survives an uninstall, so the
+# reinstalled lockerd restores the lock.
+- name: "reinstall: the lock taken before the uninstall is restored"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "locker status --json"
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "alice" }
+
+- name: "reinstall: bob is denied again"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "Locked by: alice" }
+
+- name: "reinstall: root unlocks and bob can log in"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock >/dev/null && t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "reinstall: a second install.sh run changes nothing"
+  node: target
+  type: execute
+  options:
+    command: >-
+      snap() { md5sum /etc/pam.d/sshd /etc/locker/config.yaml /etc/systemd/system/lockerd.service
+      /opt/locker/bin/locker /opt/locker/bin/lockerd /usr/lib/*/security/pam_locker.so;
+      ls /etc/pam.d | grep -c locker-backup; }; before="$(snap)";
+      /root/locker-dist/scripts/install.sh --from-dir /root/locker-dist > /root/install-3.log 2>&1 || { cat /root/install-3.log; exit 1; };
+      after="$(snap)"; t-pam-check || exit 1;
+      if [ "$before" = "$after" ]; then echo unchanged; else diff <(echo "$before") <(echo "$after"); exit 1; fi;
+      grep -F 'already configured; no changes made' /root/install-3.log
+    timeout: 180
+    evaluate:
+      exit_code: 0
+      contains: "unchanged"
+
+- name: "reinstall: lockerd is still active and unlocked after the second run"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "systemctl is-active lockerd && locker status"
+    evaluate: { exit_code: 0, contains: "not locked" }
+
+# Final removal.
+- name: "uninstall: uninstall.sh --purge succeeds"
+  node: target
+  type: execute
+  options:
+    command: "/opt/locker/uninstall.sh --purge 2>&1"
+    timeout: 120
+    evaluate: { exit_code: 0, contains: "Removed /etc/locker and /var/lib/locker" }
+
+- name: "uninstall: --purge removed config and state, but kept the group"
+  node: target
+  type: execute
+  options:
+    command: "test ! -e /etc/locker && test ! -e /var/lib/locker && test ! -e /opt/locker && getent group locker >/dev/null && echo purged"
+    evaluate: { exit_code: 0, match: purged }
+
+- name: "uninstall: --remove-group deletes the locker group"
+  node: target
+  type: execute
+  options:
+    command: "/root/locker-dist/scripts/uninstall.sh --remove-group >/dev/null 2>&1 && ! getent group locker && echo group-removed"
+    timeout: 120
+    evaluate: { exit_code: 0, match: group-removed }
+
+- name: "uninstall: nothing of locker is left in PAM after the final uninstall"
+  node: target
+  type: execute
+  options:
+    command: "grep -l pam_locker.so /etc/pam.d/* | grep -v '\\.locker-backup\\.' || echo none"
+    evaluate: { match: none }
+
+- name: "uninstall: everyone can log in after the final uninstall"
+  node: target
+  type: execute
+  options:
+    command: "for u in root alice tom bob carol sam dave; do t-ssh $u whoami || exit 1; done | tr '\\n' ' '"
+    timeout: 120
+    evaluate: { exit_code: 0, match: "root alice tom bob carol sam dave" }

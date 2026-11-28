@@ -1,0 +1,131 @@
+# 7. Notice robustness: hostile lock text must never reach a terminal as
+# escape sequences or break the 70-column box, and must not crash sshd.
+
+# Through the CLI: lockerd sanitises the reason before storing it.
+- name: "notice: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "notice: alice locks with a hostile reason"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -t 10m -r \"$(t-hostile reason)\"' | cat -v"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "System locked."
+      not_contains: "^["
+
+- name: "notice: the stored reason has no control characters"
+  node: target
+  type: execute
+  options:
+    command: "python3 -c 'import json,sys; r=json.load(open(\"/var/lib/locker/locker.lock\"))[\"reason\"]; bad=[c for c in r if ord(c)<32 or ord(c)==127]; print(\"bad=%d len=%d cjk=%s\" % (len(bad), len(r), \"中文\" in r))'"
+    evaluate:
+      exit_code: 0
+      regex: "^bad=0 len=[0-9]+ cjk=True"
+
+- name: "notice: locker status prints no escape bytes"
+  node: target
+  type: execute
+  options:
+    command: "locker status > /tmp/t-notice-plain.out; echo \"rc=$?\"; test -s /tmp/t-notice-plain.out && echo nonempty; od -An -c /tmp/t-notice-plain.out | grep -c '033' || true"
+    evaluate: { regex: "^rc=1\nnonempty\n0\n?$" }
+
+- name: "notice: bob is denied cleanly"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true > /tmp/t-notice-cli.out 2>&1; echo \"rc=$?\"; cat /tmp/t-notice-cli.out"
+    timeout: 60
+    evaluate:
+      regex: "(?s)^rc=255\n.*SYSTEM LOCK NOTICE.*Reason: evil.*中文の理由.*Unlocks at:"
+
+- name: "notice: bob's notice is a well-formed 70-column box without escapes"
+  node: target
+  type: execute
+  options:
+    command: "t-boxcheck < /tmp/t-notice-cli.out"
+    evaluate: { exit_code: 0, contains: "box ok" }
+
+- name: "notice: the 300-character reason is wrapped and truncated, not overflowing"
+  node: target
+  type: execute
+  options:
+    command: "grep -c 'LLLLLLLLLL' /tmp/t-notice-cli.out; grep -c '…' /tmp/t-notice-cli.out"
+    evaluate:
+      regex: "^[1-4]\n1\n$"
+
+- name: "notice: root clears the hostile CLI lock"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock"
+    evaluate: { exit_code: 0 }
+
+# Straight into the lockfile, bypassing lockerd: the PAM module itself must
+# sanitise every field it shows.
+- name: "notice: a lockfile with hostile user, email and reason is written"
+  node: target
+  type: execute
+  options:
+    command: "t-hostile lockfile | t-lockfile 0644 && grep -c 'u001b' /var/lib/locker/locker.lock"
+    evaluate: { exit_code: 0, match: "1" }
+
+- name: "notice: bob is denied cleanly by the hostile lockfile"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true > /tmp/t-notice-file.out 2>&1; echo \"rc=$?\"; cat /tmp/t-notice-file.out"
+    timeout: 60
+    evaluate:
+      regex: "(?s)^rc=255\n.*SYSTEM LOCK NOTICE.*Locked by: alice.*Contact: alice.*@example.com.*Reason: evil.*🔒.*Unlocks at:"
+
+- name: "notice: the hostile lockfile's notice is a well-formed box without escapes"
+  node: target
+  type: execute
+  options:
+    command: "t-boxcheck < /tmp/t-notice-file.out"
+    evaluate: { exit_code: 0, contains: "box ok" }
+
+- name: "notice: locker status sanitises the hostile lockfile too"
+  node: target
+  type: execute
+  options:
+    command: "locker status > /tmp/t-notice-status.out; echo \"rc=$?\"; test -s /tmp/t-notice-status.out && echo nonempty; od -An -c /tmp/t-notice-status.out | grep -c '033' || true"
+    evaluate: { regex: "^rc=1\nnonempty\n0\n?$" }
+
+- name: "notice: an allowed user's warning is a well-formed box too"
+  node: target
+  type: execute
+  options:
+    command: >-
+      t-interactive sam > /tmp/t-notice-warn.out;
+      grep -a 'YOU HAVE ACCESS' /tmp/t-notice-warn.out &&
+      LC_ALL=C.UTF-8 grep -a '^[┌│├└]' /tmp/t-notice-warn.out | t-boxcheck
+    timeout: 60
+    evaluate: { exit_code: 0, contains: "box ok" }
+
+- name: "notice: sshd did not crash"
+  node: target
+  type: execute
+  options:
+    command: >-
+      printf 'socket=%s\n' "$(systemctl is-active ssh.socket)";
+      printf 'journal=%s\n' "$(journalctl -u ssh -u ssh.socket --no-pager -q | wc -l)";
+      printf 'crashes=%s\n' "$(journalctl -u ssh -u ssh.socket --no-pager -q | grep -Eic 'segfault|signal 11|signal 6|core dump|SIGSEGV|SIGABRT' || true)"
+    evaluate:
+      regex: "^socket=active\njournal=[1-9][0-9]*\ncrashes=0\n?$"
+
+- name: "notice: root clears the hostile lockfile"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock >/dev/null && t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }

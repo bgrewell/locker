@@ -900,7 +900,7 @@ headers; see [From source](#from-source). Maintainer documentation:
 | `make dist` | Stages an install tree in `build/dist` for `install.sh --from-dir` |
 | `make proto` | Regenerates `api/go` from `api/locker.proto` with the pinned plugins (needs `protoc`) |
 | `make install_deps` | Checks that the libpam headers and a C compiler are present (installs nothing) |
-| `make test-e2e` | Installs DART and runs the end-to-end suite; see [Testing](#testing) |
+| `make test-e2e` | Builds `dist` and runs the end-to-end suite with DART in an LXD container; see [Testing](#testing) |
 | `make clean` | Removes `bin/` and `build/` |
 
 Before sending a change, run:
@@ -924,7 +924,16 @@ renumbering or removing them.
 
 ## Testing
 
-End-to-end tests run with DART; see [testing/README.md](testing/README.md).
+Unit tests, including the install and uninstall script tests: `make test`
+(or `make cover` for coverage).
+
+`make test-e2e` runs the end-to-end suite, the release acceptance gate. It
+builds `make dist` from the working tree, installs it with
+`scripts/install.sh --from-dir` into a throwaway LXD `ubuntu:24.04` container,
+and drives real SSH logins through sshd, PAM and `pam_locker.so`. It needs LXD
+and [DART](https://github.com/bgrewell/dart) `v0.5.0` (`make install_dart`).
+See [testing/README.md](testing/README.md) for prerequisites, how to run and
+debug the suite, and what each test group covers.
 
 ## License
 

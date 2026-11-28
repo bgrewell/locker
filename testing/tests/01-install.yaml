@@ -1,0 +1,87 @@
+# 1. Install: what install.sh --from-dir put on the system.
+- name: "install: the installer verified the module and the socket"
+  node: target
+  type: execute
+  options:
+    command: "cat /root/install-1.log"
+    evaluate:
+      regex: "(?s)PAM module verified.*lockerd is listening on /run/locker/lockerd.sock.*Installation complete"
+
+- name: "install: binaries, wrappers and uninstaller have the right owner and mode"
+  node: target
+  type: execute
+  options:
+    command: >-
+      t-expect /opt/locker/bin/locker file root:root 755 &&
+      t-expect /opt/locker/bin/lockerd file root:root 755 &&
+      t-expect /opt/locker/uninstall.sh file root:root 755 &&
+      t-expect /usr/local/bin/lock file root:root 755 &&
+      t-expect /usr/local/bin/unlock file root:root 755 &&
+      test "$(readlink /usr/local/bin/locker)" = /opt/locker/bin/locker &&
+      echo "ok: /usr/local/bin/locker -> /opt/locker/bin/locker"
+    evaluate:
+      exit_code: 0
+
+- name: "install: the PAM module sits next to pam_unix.so, root-owned 0644"
+  node: target
+  type: execute
+  options:
+    command: >-
+      dir="$(dirname "$(ls /usr/lib/*/security/pam_unix.so /lib/*/security/pam_unix.so 2>/dev/null | head -n 1)")" &&
+      t-expect "$dir/pam_locker.so" file root:root 644
+    evaluate:
+      exit_code: 0
+
+- name: "install: unit, config, state dir and socket have the right owner and mode"
+  node: target
+  type: execute
+  options:
+    command: >-
+      t-expect /etc/systemd/system/lockerd.service file root:root 644 &&
+      t-expect /etc/locker dir root:root 755 &&
+      t-expect /etc/locker/config.yaml file root:root 644 &&
+      t-expect /var/lib/locker dir root:root 755 &&
+      t-expect /run/locker dir root:root 755 &&
+      t-expect /run/locker/lockerd.sock socket root:locker 660
+    evaluate:
+      exit_code: 0
+
+- name: "install: the locker group is a system group with alice and tom"
+  node: target
+  type: execute
+  options:
+    command: "gid=$(getent group locker | cut -d: -f3) && test \"$gid\" -lt 1000 && getent group locker"
+    evaluate:
+      exit_code: 0
+      regex: "(?m)^locker:x:[0-9]+:(alice,tom|tom,alice)$"
+
+- name: "install: /etc/pam.d/sshd has each line exactly once, account line first"
+  node: target
+  type: execute
+  options:
+    command: "t-pam-check"
+    evaluate:
+      exit_code: 0
+
+- name: "install: locker --version works"
+  node: target
+  type: execute
+  options:
+    command: "locker --version"
+    evaluate:
+      exit_code: 0
+      regex: "^locker v?[0-9a-zA-Z.+-]+"
+
+- name: "install: lockerd is active"
+  node: target
+  type: service_status
+  options:
+    service: lockerd
+
+- name: "install: lockerd is enabled at boot"
+  node: target
+  type: execute
+  options:
+    command: "systemctl is-enabled lockerd"
+    evaluate:
+      match: enabled

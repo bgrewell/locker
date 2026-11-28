@@ -1,0 +1,143 @@
+# 8. CLI: usage errors, an unreachable daemon and the lock/unlock wrappers.
+- name: "cli: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "cli: lock -t bogus is a usage error (exit 2)"
+  node: target
+  type: execute
+  options:
+    command: "locker lock -t bogus 2>&1"
+    evaluate: { exit_code: 2, contains: "invalid --time-unlock value" }
+
+- name: "cli: lock -t with a negative duration is a usage error (exit 2)"
+  node: target
+  type: execute
+  options:
+    command: "locker lock -t -5m 2>&1"
+    evaluate: { exit_code: 2, contains: "must be positive" }
+
+- name: "cli: lock -t 1h --until 10:00 is a usage error (exit 2)"
+  node: target
+  type: execute
+  options:
+    command: "locker lock -t 1h --until 10:00 2>&1"
+    evaluate: { exit_code: 2, contains: "cannot be used together" }
+
+- name: "cli: lock --until with a malformed time is a usage error (exit 2)"
+  node: target
+  type: execute
+  options:
+    command: "locker lock --until 25:99 2>&1"
+    evaluate: { exit_code: 2 }
+
+- name: "cli: an unknown command is a usage error (exit 2)"
+  node: target
+  type: execute
+  options:
+    command: "locker bogus 2>&1"
+    evaluate: { exit_code: 2, contains: "unknown command \"bogus\"" }
+
+- name: "cli: an unexpected argument is a usage error (exit 2)"
+  node: target
+  type: execute
+  options:
+    command: "locker status extra 2>&1"
+    evaluate: { exit_code: 2 }
+
+- name: "cli: usage errors did not lock the system"
+  node: target
+  type: execute
+  options:
+    command: "locker status"
+    evaluate: { exit_code: 0 }
+
+- name: "cli: locker --help exits 0 and lists the commands"
+  node: target
+  type: execute
+  options:
+    command: "locker --help"
+    evaluate: { exit_code: 0, regex: "(?s)lock.*unlock.*status" }
+
+- name: "cli: lockerd is stopped"
+  node: target
+  type: execute
+  options:
+    command: "systemctl stop lockerd; systemctl is-active lockerd"
+    timeout: 60
+    evaluate: { match: inactive }
+
+- name: "cli: status exits 4 when lockerd is unreachable"
+  node: target
+  type: execute
+  options:
+    command: "locker status 2>&1"
+    evaluate: { exit_code: 4, contains: "is the lockerd service running?" }
+
+- name: "cli: lock exits 4 when lockerd is unreachable"
+  node: target
+  type: execute
+  options:
+    command: "locker lock --no-auto-unlock 2>&1"
+    evaluate: { exit_code: 4 }
+
+- name: "cli: unlock exits 4 when lockerd is unreachable"
+  node: target
+  type: execute
+  options:
+    command: "locker unlock 2>&1"
+    evaluate: { exit_code: 4 }
+
+- name: "cli: lockerd starts again"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "systemctl start lockerd; locker status"
+    timeout: 30
+    evaluate: { exit_code: 0 }
+
+- name: "cli: the lock wrapper passes its flags: lock -t 30s -r x"
+  node: target
+  type: execute
+  options:
+    command: "t-session start wrapper alice 'lock -t 30s -r x'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      regex: "System locked\\. .*Auto-unlocks at [0-9:]+ \\(in 30s\\) or when you log out\\."
+
+- name: "cli: the wrapper's lock has the reason and the 30s limit"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    extract:
+      user: { jsonpath: "$.user" }
+      reason: { jsonpath: "$.reason" }
+      left: { jsonpath: "$.unlock_in_seconds" }
+    evaluate:
+      exit_code: 1
+      user: { eq: alice }
+      reason: { eq: x }
+      left: { gt: 0, le: 30 }
+
+- name: "cli: the unlock wrapper releases it"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice unlock && locker status"
+    timeout: 60
+    evaluate: { exit_code: 0, contains: "System unlocked." }
+
+- name: "cli: the wrapper session is closed"
+  node: target
+  type: execute
+  options:
+    command: "t-session stop wrapper"
+    timeout: 30
+    evaluate: { exit_code: 0 }

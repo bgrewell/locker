@@ -1,0 +1,114 @@
+# 4. Enforcement: who may log in while the system is locked.
+# alice locks for 10 minutes, allowing carol and the devs group.
+- name: "enforce: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "enforce: alice locks for 10m allowing carol and devs"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -t 10m -u carol -g devs -r \"kernel testing\"'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      contains: "Only you, carol and members of devs can log in."
+
+- name: "enforce: the holder alice can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: alice }
+
+- name: "enforce: root can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh root whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: root }
+
+- name: "enforce: sam (sudo group, a default bypass group) can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh sam whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: sam }
+
+- name: "enforce: carol (-u carol) can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh carol whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: carol }
+
+- name: "enforce: dave (-g devs) can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh dave whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: dave }
+
+- name: "enforce: bob is denied with the lock notice"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      not_contains: "bob\n"
+      regex: "(?s)SYSTEM LOCK NOTICE.*Locked by: alice.*Reason: kernel testing.*Locked since: [0-9-]+ [0-9:]+ .*Unlocks at: [0-9-]+ [0-9:]+ .*\\(in [0-9]+m\\)"
+
+- name: "enforce: bob's notice is a well-formed box"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true > /tmp/t-enforce-bob.out 2>&1; t-boxcheck < /tmp/t-enforce-bob.out"
+    timeout: 60
+    evaluate: { exit_code: 0, contains: "box ok" }
+
+- name: "enforce: tom (in locker, but not allowed by this lock) is denied"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh tom whoami 2>&1"
+    timeout: 60
+    evaluate:
+      exit_code: 255
+      contains: "SYSTEM LOCK NOTICE"
+
+- name: "enforce: an allowed user is warned at an interactive login"
+  node: target
+  type: execute
+  options:
+    command: "t-interactive carol"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      regex: "(?s)SYSTEM LOCKED - YOU HAVE ACCESS.*Locked by: alice.*Reason: kernel testing"
+
+- name: "enforce: alice unlocks"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker unlock'"
+    timeout: 60
+    evaluate: { exit_code: 0, contains: "System unlocked." }
+
+- name: "enforce: bob can log in again after the unlock"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }

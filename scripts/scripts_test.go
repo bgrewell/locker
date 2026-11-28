@@ -704,6 +704,30 @@ func TestScriptsRequireRoot(t *testing.T) {
 	}
 }
 
+// TestScriptsAllowEmptyRoot guards against "${ROOT:?}" expansions. ROOT is
+// empty when the scripts run against the real system, where such an
+// expansion aborts the script half-way (uninstall.sh used to stop after the
+// PAM edit, leaving /opt/locker and the module behind and failing --purge).
+// The tests in this file always set --root, so only a source check can catch
+// it; the end-to-end suite covers the real-system path.
+func TestScriptsAllowEmptyRoot(t *testing.T) {
+	guard := regexp.MustCompile(`\$\{ROOT:\?`)
+	for _, script := range []string{"install.sh", "uninstall.sh"} {
+		t.Run(script, func(t *testing.T) {
+			b, err := os.ReadFile(scriptPath(t, script))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, line := range strings.Split(string(b), "\n") {
+				if guard.MatchString(line) {
+					t.Errorf("%s:%d requires a non-empty ROOT, which is empty on a real install: %s",
+						script, i+1, strings.TrimSpace(line))
+				}
+			}
+		})
+	}
+}
+
 func TestUninstall(t *testing.T) {
 	tests := []struct {
 		name        string

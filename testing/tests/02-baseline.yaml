@@ -1,0 +1,94 @@
+# 2. Baseline: with the module installed and no lock, nobody is affected.
+- name: "baseline: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      not_contains: WARNING
+
+- name: "baseline: root can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh root whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: root }
+
+- name: "baseline: alice can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: alice }
+
+- name: "baseline: tom can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh tom whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: tom }
+
+- name: "baseline: bob can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "baseline: carol can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh carol whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: carol }
+
+- name: "baseline: sam can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh sam whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: sam }
+
+- name: "baseline: dave can log in"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh dave whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: dave }
+
+- name: "baseline: locker status exits 0 and says not locked"
+  node: target
+  type: execute
+  options:
+    command: "locker status"
+    evaluate:
+      exit_code: 0
+      match: "The system is not locked."
+
+- name: "baseline: locker status --json parses and says unlocked"
+  node: target
+  type: execute
+  options:
+    command: "locker status --json"
+    evaluate:
+      exit_code: 0
+      json_path: { path: "state", equals: "unlocked" }
+
+- name: "baseline: a locker group member can read the status"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker status'"
+    timeout: 60
+    evaluate:
+      exit_code: 0
+      match: "The system is not locked."

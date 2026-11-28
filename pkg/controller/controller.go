@@ -232,11 +232,15 @@ func (lc *StandardLockController) Unlock() error {
 }
 
 // UnlockIf is Unlock guarded by check, which runs while the lock state is held so that the lock it approves is
-// the lock that is released.
+// the lock that is released. While the controller is started and holds no lock in memory, a lockfile on disk is
+// adopted first, so that root can clear an unreadable lockfile that appeared while lockerd was running.
 func (lc *StandardLockController) UnlockIf(check UnlockCheck) error {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 
+	if err := lc.adoptIfUnlockedLocked(); err != nil {
+		return err
+	}
 	if !lc.lockedLocked() {
 		return ErrNotLocked
 	}
@@ -289,10 +293,17 @@ func lockFields(lf *lock.LockFile) []zap.Field {
 
 // Status returns the current lock status and a copy of the current lockfile. While the system is held by an
 // unreadable lockfile it reports StatusLocked with UnknownHolder and a Reason describing the problem.
+//
+// While the controller is started and holds no lock in memory, the lockfile on disk is checked first, so a lockfile
+// that appeared while lockerd was running but that the watcher could not adopt (an unreadable or untrusted one, which
+// the PAM module enforces) is reported rather than hidden.
 func (lc *StandardLockController) Status() (status lock.LockStatus, lf *lock.LockFile, err error) {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 
+	if err := lc.adoptIfUnlockedLocked(); err != nil {
+		return lock.StatusUnknown, nil, err
+	}
 	switch {
 	case lc.corrupt != nil:
 		return lock.StatusLocked, &lock.LockFile{
@@ -354,6 +365,17 @@ func (lc *StandardLockController) adoptFromDiskLocked() error {
 	default:
 		return fmt.Errorf("read lockfile: %w", err)
 	}
+}
+
+// adoptIfUnlockedLocked adopts a lockfile found on disk (see adoptFromDiskLocked) while the controller is started
+// and holds no lock in memory. The watcher only adopts readable lockfiles, so this is how Status and UnlockIf see an
+// unreadable or untrusted lockfile that appeared while lockerd was running unlocked. Nothing is adopted before Start
+// or during Stop, so that no processing loop is started then. The caller must hold lc.mu.
+func (lc *StandardLockController) adoptIfUnlockedLocked() error {
+	if lc.lockedLocked() || !lc.started || lc.stopping {
+		return nil
+	}
+	return lc.adoptFromDiskLocked()
 }
 
 // restoreLocked loads the lockfile from disk into memory during Start. On error the in-memory state is unchanged.

@@ -14,6 +14,13 @@ TOOLS_DIR   := $(CURDIR)/bin/tools
 PROTOC_GEN_GO_VERSION      := v1.36.5
 PROTOC_GEN_GO_GRPC_VERSION := v1.5.1
 GOLANGCI_LINT_VERSION      := v2.14.0
+# The DART release the end-to-end suite is written for (see testing/README.md).
+DART_VERSION               := v0.5.0
+
+DART        ?= dart
+E2E_REPORT  ?= build/e2e-junit.xml
+# Makes the LXD container name (locker-e2e-<id>) unique per run.
+E2E_RUN_ID  ?= $(shell date +%s)
 
 LDFLAGS := -X 'main.version=$(VERSION)' \
            -X 'main.builddate=$(BUILD_DATE)' \
@@ -106,12 +113,26 @@ dist: all
 clean:
 	rm -rf bin/ build/
 
-## install_dart: install the 'dart' test tool for running E2E tests.
+## install_dart: install the pinned DART release used by the end-to-end suite.
 install_dart:
-	@echo "Installing dart test tool..."
-	$(GO) install github.com/bgrewell/dart/cmd/dart@latest
+	$(GO) install github.com/bgrewell/dart/cmd/dart@$(DART_VERSION)
 
-## test-e2e: run end-to-end tests using dart.
-test-e2e: install_dart
-	@echo "Running end-to-end tests..."
-	dart -c testing/locker-e2e.yaml
+## test-e2e: build dist, run the DART suite in a throwaway LXD container and
+## fail unless its JUnit report shows that tests ran and none failed. Needs LXD
+## and dart $(DART_VERSION) (make install_dart); see testing/README.md.
+test-e2e: dist
+	@command -v $(DART) >/dev/null 2>&1 || { \
+		echo "error: $(DART) not found; install it with 'make install_dart' ($(DART_VERSION))" >&2; exit 1; }
+	@$(DART) -V 2>/dev/null | grep -q '$(DART_VERSION) ' || \
+		echo "warning: the suite is written for dart $(DART_VERSION); found: $$($(DART) -V 2>/dev/null | head -n 1)" >&2
+	@mkdir -p $(dir $(E2E_REPORT))
+	@rm -f $(E2E_REPORT)
+	$(DART) -c testing/locker-e2e.yaml --vars run_id=$(E2E_RUN_ID) -r junit:$(E2E_REPORT)
+	@# dart exits 0 on a bad flag without running anything, so the report is the verdict.
+	@test -s $(E2E_REPORT) || { echo "error: $(E2E_REPORT) was not written; the suite did not run" >&2; exit 1; }
+	@head=$$(grep -o '<testsuite [^>]*>' $(E2E_REPORT) | head -n 1); \
+	tests=$$(printf '%s' "$$head" | sed -n 's/.* tests="\([0-9]*\)".*/\1/p'); \
+	fails=$$(printf '%s' "$$head" | sed -n 's/.* failures="\([0-9]*\)".*/\1/p'); \
+	errs=$$(printf '%s' "$$head" | sed -n 's/.* errors="\([0-9]*\)".*/\1/p'); \
+	echo "e2e: $${tests:-?} tests, $${fails:-?} failures, $${errs:-?} errors ($(E2E_REPORT))"; \
+	[ "$${tests:-0}" -gt 0 ] && [ "$$fails" = 0 ] && [ "$$errs" = 0 ]

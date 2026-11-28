@@ -1,0 +1,11 @@
+# Teardown steps only run when the test phase reaches its end. DART deletes the
+# container itself in node teardown, which also runs after failing tests or an
+# aborted run (but not after --setup-only or -u, which leave it up for
+# debugging; remove it then with --teardown-only and the same run_id).
+- name: remove the packaged dist from the host
+  node: host
+  step:
+    type: execute
+    options:
+      command: "rm -f ../build/e2e/locker-dist.tar.gz"
+      timeout: 30

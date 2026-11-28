@@ -1,0 +1,16 @@
+# host builds the artifacts. Its commands run in the testing/ directory.
+- name: host
+  type: local
+  options:
+    shell: /bin/bash
+
+# target is the system under test. ubuntu:24.04 has glibc 2.39, the same as
+# the Ubuntu 24.04 build host, so a pam_locker.so built by `make dist` loads in
+# it. The instance name carries run_id so parallel or leftover runs never
+# collide with each other or with unrelated containers.
+- name: target
+  type: lxd
+  options:
+    image: ubuntu:24.04
+    instance_type: container
+    instance_name: "locker-e2e-{{var.run_id}}"
