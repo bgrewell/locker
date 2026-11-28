@@ -158,17 +158,24 @@ systems, build [from source](#from-source).
 
 ### Quick install
 
+> **Until the r1 release is published, install [from source](#from-source).**
+> The quick install and the verified install below need a release built with
+> the current layout (`locker_<version>_linux_amd64.tar.gz` plus
+> `checksums.txt`), and until r1 the quick-install URL still serves the old
+> v0.1.x installer, which cannot install this version. Do not run the commands
+> below before then.
+
+From the r1 release onward:
+
     curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash
 
 To install a specific release instead of the latest one:
 
     curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash -s -- --version v1.0.0
 
-The quick install needs a published release built with the current layout
-(`locker_<version>_linux_amd64.tar.gz` plus `checksums.txt`). Until the first
-such release is out, install [from source](#from-source).
-
 ### Verified install
+
+Available from the r1 release onward, like the quick install.
 
 The installer checks the release archive against the release's `checksums.txt`
 (SHA-256) before it installs anything. `checksums.txt` comes from the same place
@@ -508,8 +515,8 @@ system is just `{"state": "unlocked"}`.
 
 | Field | Meaning |
 |---|---|
-| `state` | `locked`, `unlocked` or `unknown` |
-| `user`, `uid` | The lock holder. An unreadable lockfile shows `unknown` and uid `-1` |
+| `state` | `locked` or `unlocked` |
+| `user`, `uid` | The lock holder |
 | `email`, `reason` | The contact address and reason, if given |
 | `session_id`, `tty` | The holder's logind session and terminal, if known |
 | `allowed_users`, `allowed_groups` | Who else may log in |
@@ -519,6 +526,19 @@ system is just `{"state": "unlocked"}`.
 | `unlock_after_idle_seconds` | The idle time after which the lock ends |
 
 For example, `locker status --json | jq -r .state`.
+
+**An unreadable lockfile.** When the lockfile exists but cannot be read or is
+not trusted (and `fail_open` is `false`), the system counts as locked by an
+unknown holder: `state` is `"locked"`, `user` is `"unknown"`, `uid` is `-1`,
+and `reason` is the fixed text
+`lockfile is unreadable; run 'locker unlock' as root to clear it`. The text
+output shows `Held by:  unknown (uid -1)` with the same reason, and the exit
+code is 1. The underlying error is only in the `lockerd` log.
+
+`lockerd` always reports one of the two states above. The CLI only prints
+`"state": "unknown"` (and `The lock state is unknown; check the lockerd log.`,
+exit code 3) if `lockerd` answers with a state it does not recognise, which the
+current `lockerd` never does.
 
 ### Exit codes
 
@@ -531,7 +551,13 @@ For example, `locker status --json | jq -r .state`.
 | 4 | `lockerd` could not be reached |
 | 5 | Permission denied: you are not `root` or in the `locker` group, or you tried to unlock someone else's lock |
 
-Errors are printed to stderr, prefixed with `locker:`.
+Errors are printed to stderr. Errors from `locker` itself and from `lockerd`
+are prefixed with `locker:`, for example
+`locker: invalid --time-unlock value "0": the duration must be positive`.
+Errors from the flag parser, such as an unknown flag (`unknown flag: --bogus`)
+or a stray argument (`unexpected argument "lock"`), are printed without the
+prefix and followed by the command's help. Usage errors exit with code 2
+either way.
 
 ## Session and idle unlock
 
@@ -708,8 +734,13 @@ lock, unlock and automatic unlock naming the holder and the cause.
 
 ## Locked out?
 
-- **Root can always log in.** Use the console, a cloud provider's serial
-  console, or any root session you still have.
+- **Locker never blocks root, but `sshd` may.** The PAM module always lets
+  `root` in, but `sshd`'s own settings still apply: with
+  `PermitRootLogin no` (or `prohibit-password` without a key for root, or an
+  `AllowUsers`/`DenyUsers` rule that excludes root), root cannot log in over
+  SSH whatever Locker does. Plan your way back in before you need it: the
+  local console, a cloud provider's serial or recovery console, a root shell
+  you still have, or a bypass user who can `sudo`.
 - **Release the lock:** run `sudo locker unlock`. If `lockerd` is not running,
   delete the lockfile as root: `rm /var/lib/locker/locker.lock`. A running
   `lockerd` notices the file is gone and treats the system as unlocked.
@@ -743,22 +774,27 @@ system they must not use.
   reach `lockerd` unless they are in the `locker` group, cannot pose as someone
   else when they do (identity comes from `SO_PEERCRED`, not from the request),
   and cannot release another user's lock.
-- Denial of service by a planted lockfile. The lockfile used to live in the
-  world-writable `/var/lock`, where anyone could create one; it now lives in
-  `/var/lib/locker`, and a file there that is not owned by root, is writable by
-  others or is not a regular file is not trusted.
+- Unprivileged users planting a lockfile. The lockfile used to live in the
+  world-writable `/var/lock`, where anyone could create one and lock everyone
+  out. It now lives in `/var/lib/locker`, which only root can write to, so an
+  unprivileged user cannot create, replace or remove it. This is what protects
+  the lock; the trust checks below are a second line. A file there that is not
+  owned by root, is writable by others or is not a regular file is not trusted
+  and is treated like an unreadable lockfile. That is not harmless: with the
+  default `fail_open: false`, it keeps the system locked for everyone except
+  root and the bypass users and groups until root clears it.
 - Terminal injection through the lock notice. The reason, email and names are
   shown on other users' terminals, so control characters, escape sequences and
   bidirectional overrides are removed and lengths are capped, both when the lock
   is taken and when it is displayed.
-- Lockouts caused by Locker itself. `root` is always let in, the bypass groups
+- Lockouts caused by Locker itself. Locker always lets `root` in, the bypass groups
   are let in even when the lockfile is unreadable, a panic in the PAM module
   becomes a refused login rather than a crash of `sshd`, and the installer
   refuses to enable a module that cannot be loaded.
 
 **What it does not protect against.**
 
-- **Root and administrators.** `root` can always log in, edit or delete the
+- **Root and administrators.** Locker always lets `root` log in, and root can edit or delete the
   lockfile, and stop `lockerd`. By default every member of `sudo`, `admin` and
   `wheel` can log in during a lock too, which is reasonable because they could
   remove Locker anyway. Narrow `bypass_groups` if you want administrators to
@@ -826,9 +862,11 @@ proves integrity but not authenticity.
 - `lockerd` reads its configuration only when it starts.
 - Helper programs are only looked for in standard locations. On systems that
   install `getent`, `id`, `loginctl` or `dbus-send` elsewhere (NixOS, Guix and
-  other non-FHS layouts) these lookups fail: users and groups cannot be
-  resolved, so only root can lock, and sessions and email addresses cannot be
-  looked up.
+  other non-FHS layouts) these lookups fail. `lockerd` then cannot resolve any
+  caller's user name, so **nobody can lock, root included**. The `locker` group
+  cannot be found either, so the socket stays root-only. Root can still run
+  `locker status` and `locker unlock`, and sessions and email addresses cannot
+  be looked up.
 - A host whose NSS talks to LDAP directly (without SSSD or nscd) needs
   `AF_INET` and `AF_INET6` allowed, and `IPAddressDeny=` cleared, in a drop-in
   for `lockerd.service`.
@@ -873,8 +911,8 @@ Before sending a change, run:
     go test -race ./...
     make pam_locker   # the cgo c-shared build
 
-`.github/workflows/test.yml` runs the same checks on every push and pull
-request, and `.github/workflows/govulncheck.yml` checks the dependencies for
+`.github/workflows/test.yml` runs the same checks on pushes to `main` and on
+pull requests, and `.github/workflows/govulncheck.yml` checks the dependencies for
 known vulnerabilities.
 
 **Regenerating the API.** After changing `api/locker.proto`, run `make proto`.
