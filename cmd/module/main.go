@@ -22,29 +22,79 @@ typedef cString *cStringArray;
 import "C"
 import (
 	"fmt"
-	"locker/internal/access"
-	"time"
+	"log/syslog"
 	"unsafe"
+
+	"locker/internal/access"
 )
 
-// Define PAM return constants. (Ensure these values match your system’s definitions.)
-const (
-	PAM_SUCCESS  = 0
-	PAM_AUTH_ERR = 1
-)
+// syslogTag identifies this module's messages in the system log.
+const syslogTag = "pam_locker"
+
+// moduleLogger sends module diagnostics to syslog. It never writes to the
+// host process's stdout or stderr, and silently discards messages when syslog
+// is unavailable.
+type moduleLogger struct {
+	w     *syslog.Writer
+	debug bool
+}
+
+// newLogger opens a syslog connection for one PAM call. Debug messages are
+// only emitted when debug is true.
+func newLogger(debug bool) *moduleLogger {
+	w, err := syslog.New(syslog.LOG_AUTHPRIV|syslog.LOG_NOTICE, syslogTag)
+	if err != nil {
+		w = nil
+	}
+	return &moduleLogger{w: w, debug: debug}
+}
+
+// Close releases the syslog connection.
+func (l *moduleLogger) Close() {
+	if l.w != nil {
+		_ = l.w.Close() // Nothing useful can be done if closing fails.
+	}
+}
+
+// Warningf logs a message at warning priority.
+func (l *moduleLogger) Warningf(format string, args ...any) {
+	if l.w != nil {
+		_ = l.w.Warning(fmt.Sprintf(format, args...)) // Logging is best effort.
+	}
+}
+
+// Debugf logs a message at debug priority when debugging is enabled.
+func (l *moduleLogger) Debugf(format string, args ...any) {
+	if l.debug && l.w != nil {
+		_ = l.w.Debug(fmt.Sprintf(format, args...)) // Logging is best effort.
+	}
+}
+
+// recoverPanic converts a panic in an exported PAM function into
+// PAM_SERVICE_ERR so that it never aborts the host process, and logs it to
+// syslog. It must be deferred directly, before anything that may panic.
+func recoverPanic(fn string, ret *C.int) {
+	if r := recover(); r != nil {
+		log := newLogger(false)
+		defer log.Close()
+		log.Warningf("%s: recovered from panic: %v", fn, r)
+		*ret = C.PAM_SERVICE_ERR
+	}
+}
 
 // getArgs converts the C argv array into a Go []string.
 // It safely handles the case where no arguments are provided.
 func getArgs(argc C.int, argv C.cStringArray) []string {
 	count := int(argc)
-	if count == 0 || argv == nil {
-		return []string{}
+	if count <= 0 || argv == nil {
+		return nil
 	}
-	// Create a slice backed by the C array.
-	args := (*[1 << 28]*C.char)(unsafe.Pointer(argv))[:count:count]
-	out := make([]string, count)
-	for i, s := range args {
-		out[i] = C.GoString(s)
+	args := unsafe.Slice((**C.char)(unsafe.Pointer(argv)), count)
+	out := make([]string, 0, count)
+	for _, s := range args {
+		if s != nil {
+			out = append(out, C.GoString(s))
+		}
 	}
 	return out
 }
@@ -64,42 +114,46 @@ func sendMessage(pamh *C.pam_handle_t, message string) C.int {
 	// Retrieve the conversation pointer from the PAM context.
 	var conv *C.struct_pam_conv
 	ret := C.pam_get_item(pamh, C.PAM_CONV, (*unsafe.Pointer)(unsafe.Pointer(&conv)))
-	if ret != C.int(PAM_SUCCESS) || conv == nil {
+	if ret != C.PAM_SUCCESS {
 		return ret
 	}
-
-	// Optionally check that the conversation function pointer is not nil.
-	if conv.conv == nil {
-		return C.int(-1)
+	if conv == nil || conv.conv == nil {
+		return C.PAM_CONV_ERR
 	}
 
 	// Create the C string for the message.
 	cMsg := C.CString(message)
 	defer C.free(unsafe.Pointer(cMsg))
 
-	// Set up a pam_message with PAM_TEXT_INFO style.
-	var pamMsg C.struct_pam_message
+	// Allocate the message in C memory so that no Go pointer is passed to C
+	// inside C memory.
+	pamMsg := (*C.struct_pam_message)(C.calloc(1, C.size_t(unsafe.Sizeof(C.struct_pam_message{}))))
+	if pamMsg == nil {
+		return C.PAM_BUF_ERR
+	}
+	defer C.free(unsafe.Pointer(pamMsg))
 	pamMsg.msg_style = C.PAM_TEXT_INFO
 	pamMsg.msg = cMsg
 
-	// Allocate C memory for one pointer (avoiding Go pointer to Go memory issues).
-	size := C.size_t(unsafe.Sizeof((*C.struct_pam_message)(nil)))
-	msgsPtr := C.malloc(size)
+	// Allocate C memory for the array of one message pointer.
+	msgsPtr := (**C.struct_pam_message)(C.malloc(C.size_t(unsafe.Sizeof((*C.struct_pam_message)(nil)))))
 	if msgsPtr == nil {
-		return C.int(-1) // Allocation error.
+		return C.PAM_BUF_ERR
 	}
-	defer C.free(msgsPtr)
+	defer C.free(unsafe.Pointer(msgsPtr))
+	*msgsPtr = pamMsg
 
-	// Store the address of pamMsg into the allocated C memory.
-	*(**C.struct_pam_message)(msgsPtr) = &pamMsg
-
-	var resp *C.struct_pam_response = nil
+	var resp *C.struct_pam_response
 
 	// Call the conversation function using the C-allocated pointer.
-	ret = C.call_conv(conv, 1, (**C.struct_pam_message)(msgsPtr), &resp)
+	ret = C.call_conv(conv, 1, msgsPtr, &resp)
 
-	// If a response was allocated, free it.
+	// Free the response array and the response string it may hold; the
+	// module owns both once the conversation function returns.
 	if resp != nil {
+		if resp.resp != nil {
+			C.free(unsafe.Pointer(resp.resp))
+		}
 		C.free(unsafe.Pointer(resp))
 	}
 	return ret
@@ -108,105 +162,110 @@ func sendMessage(pamh *C.pam_handle_t, message string) C.int {
 // Exported PAM function for setting credentials.
 
 //export pam_sm_setcred
-func pam_sm_setcred(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) C.int {
-	if debugEnabled(argc, argv) {
-		timestamp := time.Now().Format(time.RFC3339)
-		fmt.Printf("%s: pam_sm_setcred has been called\n", timestamp)
-	}
+func pam_sm_setcred(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) (ret C.int) {
+	defer recoverPanic("pam_sm_setcred", &ret)
+	log := newLogger(debugEnabled(argc, argv))
+	defer log.Close()
 
-	return C.int(PAM_SUCCESS)
+	log.Debugf("pam_sm_setcred has been called")
+	return C.PAM_SUCCESS
 }
 
 // Exported PAM function for account management.
 // This is typically called to enforce account restrictions after authentication.
 
 //export pam_sm_acct_mgmt
-func pam_sm_acct_mgmt(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) C.int {
-	if debugEnabled(argc, argv) {
-		timestamp := time.Now().Format(time.RFC3339)
-		fmt.Printf("%s: pam_sm_acct_mgmt has been called\n", timestamp)
-	}
+func pam_sm_acct_mgmt(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) (ret C.int) {
+	defer recoverPanic("pam_sm_acct_mgmt", &ret)
+	log := newLogger(debugEnabled(argc, argv))
+	defer log.Close()
+
+	log.Debugf("pam_sm_acct_mgmt has been called")
+
+	prompt := C.CString("Username: ")
+	defer C.free(unsafe.Pointer(prompt))
 
 	var pUsername *C.char
-	ret := C.pam_get_user(pamh, &pUsername, C.CString("Username: "))
-	if ret != C.int(PAM_SUCCESS) {
-		return ret
+	if rc := C.pam_get_user(pamh, &pUsername, prompt); rc != C.PAM_SUCCESS {
+		log.Warningf("pam_get_user failed: %d", int(rc))
+		return rc
+	}
+	if pUsername == nil {
+		log.Warningf("pam_get_user returned no user")
+		return C.PAM_USER_UNKNOWN
 	}
 
 	// Convert the C string to a Go string.
 	username := C.GoString(pUsername)
 
 	// Check access policy.
-	approved, reason := access.CheckAccess(username)
+	checker := access.NewChecker(access.WithLogger(log.Warningf))
+	approved, reason := checker.CheckAccess(username)
 	if approved {
-		return C.int(PAM_SUCCESS)
+		log.Debugf("access granted to %q", username)
+		return C.PAM_SUCCESS
 	}
+
+	log.Debugf("access denied to %q", username)
 
 	// Send a message to the user explaining why access was denied
-	if ret := sendMessage(pamh, reason); ret != C.int(PAM_SUCCESS) {
-		fmt.Println("Failed to send reason to ssh client")
+	if rc := sendMessage(pamh, reason); rc != C.PAM_SUCCESS {
+		log.Warningf("failed to send lock notice to %q: %d", username, int(rc))
 	}
 
-	// Default to denying access.
-	return C.int(PAM_AUTH_ERR)
+	return C.PAM_PERM_DENIED
 }
 
 // Exported PAM function for authentication.
-// In this sample, it always allows access by returning PAM_SUCCESS.
-// after sending a message to the user.
+// It always returns PAM_SUCCESS; access is enforced in pam_sm_acct_mgmt.
 
 //export pam_sm_authenticate
-func pam_sm_authenticate(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) C.int {
-	if debugEnabled(argc, argv) {
-		timestamp := time.Now().Format(time.RFC3339)
-		fmt.Printf("%s: pam_sm_authenticate has been called\n", timestamp)
-	}
+func pam_sm_authenticate(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) (ret C.int) {
+	defer recoverPanic("pam_sm_authenticate", &ret)
+	log := newLogger(debugEnabled(argc, argv))
+	defer log.Close()
+
+	log.Debugf("pam_sm_authenticate has been called")
 
 	// Nothing happens in here because this function is only called on SSH connections if the user is
 	// not using a key to authenticate. Key based authentication bypasses the auth portion of the PAM flow.
 	// In order to get consistent behavior, we need to use the account management function to enforce access
 	// restrictions.
-	return C.int(PAM_SUCCESS)
+	return C.PAM_SUCCESS
 }
 
 // Exported PAM session function for opening a session.
 // This function is called during session setup (after successful authentication).
 
 //export pam_sm_open_session
-func pam_sm_open_session(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) C.int {
-	if debugEnabled(argc, argv) {
-		timestamp := time.Now().Format(time.RFC3339)
-		fmt.Printf("%s: pam_sm_open_session has been called\n", timestamp)
-	}
+func pam_sm_open_session(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) (ret C.int) {
+	defer recoverPanic("pam_sm_open_session", &ret)
+	log := newLogger(debugEnabled(argc, argv))
+	defer log.Close()
 
-	// TODO: CheckWarning missing logic
-	warning := access.CheckWarning()
-	if warning != "" {
-		// Send a message to the user explaining why access was denied
-		if ret := sendMessage(pamh, warning); ret != C.int(PAM_SUCCESS) {
-			fmt.Println("Failed to send warning to ssh client")
+	log.Debugf("pam_sm_open_session has been called")
+
+	checker := access.NewChecker(access.WithLogger(log.Warningf))
+	if warning := checker.CheckWarning(); warning != "" {
+		if rc := sendMessage(pamh, warning); rc != C.PAM_SUCCESS {
+			log.Warningf("failed to send lock warning: %d", int(rc))
 		}
 	}
 
-	// This is not used either, mostly due to the fact that many other outputs like MOTD etc are printed at this time
-	// and so our lock message gets lost in the noise as well as it is a weird user experience since it appears to have
-	// connected only to be dropped and locked out which if not paying attention could result in them thinking they are
-	// connected when they are not.
-	return C.int(PAM_SUCCESS)
+	return C.PAM_SUCCESS
 }
 
 // Exported PAM session function for closing a session.
 // This function is called when the user logs out or the session is otherwise terminated.
 
 //export pam_sm_close_session
-func pam_sm_close_session(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) C.int {
-	if debugEnabled(argc, argv) {
-		timestamp := time.Now().Format(time.RFC3339)
-		fmt.Printf("%s: pam_sm_close_session has been called\n", timestamp)
-	}
+func pam_sm_close_session(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStringArray) (ret C.int) {
+	defer recoverPanic("pam_sm_close_session", &ret)
+	log := newLogger(debugEnabled(argc, argv))
+	defer log.Close()
 
-	// Optionally, perform cleanup tasks here.
-	return C.int(PAM_SUCCESS)
+	log.Debugf("pam_sm_close_session has been called")
+	return C.PAM_SUCCESS
 }
 
 // main is required for buildmode=c-shared.
