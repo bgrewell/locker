@@ -33,7 +33,7 @@ const Ellipsis = "…"
 //
 // It drops C0 and C1 control characters (including ESC and DEL), complete
 // ANSI CSI escape sequences, bidirectional override and isolate characters,
-// and invalid UTF-8. Tabs, newlines, carriage returns and Unicode line or
+// zero-width and tag characters, and invalid UTF-8. Tabs, newlines, carriage returns and Unicode line or
 // paragraph separators become plain spaces so that words do not run together.
 // Plain spaces are kept as they are.
 func Sanitize(s string, maxRunes int) string {
@@ -54,7 +54,7 @@ func Sanitize(s string, maxRunes int) string {
 		case r == '\t' || r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029':
 			b.WriteByte(' ')
 			count++
-		case unicode.IsControl(r) || isBidiControl(r):
+		case unicode.IsControl(r) || isBidiControl(r) || isInvisibleFormat(r):
 			// Drops the character.
 		default:
 			b.WriteRune(r)
@@ -84,6 +84,22 @@ func escapeLen(s string) int {
 	}
 	// Unterminated sequence; drops the remainder.
 	return len(s)
+}
+
+// isInvisibleFormat reports whether r is a zero-width or tag character that
+// can hide or smuggle text without being visible.
+func isInvisibleFormat(r rune) bool {
+	switch {
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x2060 && r <= 0x2064:
+		return true
+	case r == 0xfeff:
+		return true
+	case r >= 0xe0000 && r <= 0xe007f:
+		return true
+	}
+	return false
 }
 
 // isBidiControl reports whether r is a bidirectional formatting character

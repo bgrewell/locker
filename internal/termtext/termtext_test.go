@@ -34,6 +34,8 @@ func TestSanitize(t *testing.T) {
 		{name: "c1 nel removed", in: "a\u0085b", want: "ab"},
 		{name: "bidi override removed", in: "abc\u202edcba\u202c", want: "abcdcba"},
 		{name: "bidi isolate removed", in: "\u2066x\u2069\u200f", want: "x"},
+		{name: "zero width characters removed", in: "a\u200bb\u200dc\u2060d\ufeffe", want: "abcde"},
+		{name: "tag characters removed", in: "x\U000e0041\U000e007fy", want: "xy"},
 		{name: "invalid utf8 removed", in: "a\xffb\xc3", want: "ab"},
 		{name: "multibyte kept", in: "café 日本語 🔒", want: "café 日本語 🔒"},
 		{name: "truncated to max runes", in: "日本語テキスト", maxRunes: 3, want: "日本語"},
