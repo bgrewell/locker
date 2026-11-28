@@ -26,6 +26,10 @@ import (
 // UnknownHolder is the user reported by Status while the system is held by an unreadable lockfile.
 const UnknownHolder = "unknown"
 
+// CorruptLockReason is the Reason reported by Status while the system is held by an unreadable lockfile. The
+// underlying error is logged rather than returned so that paths and parse details are not exposed to clients.
+const CorruptLockReason = "lockfile is unreadable; run 'locker unlock' as root to clear it"
+
 // LockController manages the lock state of the system.
 type LockController interface {
 	// Start restores any lock found on disk, resumes its background loops and starts following external changes
@@ -51,6 +55,10 @@ type LockController interface {
 var _ LockController = &StandardLockController{}
 
 // StandardLockController is the default implementation of the LockController interface.
+//
+// All lock state is guarded by mu. Lockfile I/O is done while holding mu so decisions cannot interleave; this is
+// safe because lock.ReadLockfile never blocks (no symlinks, non-blocking open, regular files only) and reads at most
+// lock.MaxLockfileSize bytes, and writes and removals are single bounded operations on a local file.
 //
 // All lock state is guarded by mu. The system is in one of three states: unlocked (lockfile and corrupt are both
 // nil), locked (lockfile is set) or held by an unreadable lockfile (corrupt is set). While Started, one directory
@@ -102,8 +110,11 @@ func newStandardLockController(configuration *config.Configuration, log *zap.Log
 
 // Start restores a lock left on disk by a previous run of the daemon and starts watching the lockfile.
 //
+// The lockfile directory is created with mode 0755 if missing; Start fails if it is owned by anyone other than root
+// or the daemon's effective uid, or is writable by group or others.
+//
 // If the restored lock's UnlockTime has passed, the system is unlocked immediately; otherwise its processing loop
-// is resumed. An unreadable lockfile is handled according to configuration.FailOpen: when true it is moved aside
+// is resumed. An unreadable or untrusted lockfile is handled according to configuration.FailOpen: when true it is moved aside
 // to "<path>.corrupt-<timestamp>" and the system starts unlocked; when false it is left in place and the system
 // starts held by the unreadable lockfile until Unlock is called. Any other read error is returned and leaves the
 // controller unchanged.
@@ -113,6 +124,10 @@ func (lc *StandardLockController) Start() error {
 
 	if lc.started {
 		return nil
+	}
+	dir := filepath.Dir(lc.configuration.LockFileLocation)
+	if err := lock.EnsureLockDir(dir); err != nil {
+		return fmt.Errorf("lockfile directory %s must be owned by root (or the daemon user) and not writable by group or others: %w", dir, err)
 	}
 	if err := lc.restoreLocked(); err != nil {
 		return err
@@ -204,7 +219,7 @@ func (lc *StandardLockController) Status() (status lock.LockStatus, lf *lock.Loc
 		return lock.StatusLocked, &lock.LockFile{
 			User:   UnknownHolder,
 			UID:    -1,
-			Reason: fmt.Sprintf("lockfile is unreadable (%v); unlock to clear it", lc.corrupt),
+			Reason: CorruptLockReason,
 		}, nil
 	case lc.lockfile != nil:
 		return lock.StatusLocked, cloneLockfile(lc.lockfile), nil
@@ -223,7 +238,8 @@ func (lc *StandardLockController) lockedLocked() bool {
 	return lc.lockfile != nil || lc.corrupt != nil
 }
 
-// readLockfile reads the lockfile and treats one without a user (including JSON null) as corrupt.
+// readLockfile reads the lockfile and treats one without a user (including JSON null) as corrupt. Untrusted
+// lockfiles (see lock.ErrUntrustedLockfile) wrap lock.ErrCorruptLockfile and are therefore handled as corrupt.
 func (lc *StandardLockController) readLockfile() (*lock.LockFile, error) {
 	path := lc.configuration.LockFileLocation
 	lf, err := lock.ReadLockfile(path)
@@ -527,6 +543,11 @@ func (lc *StandardLockController) handleChanged() {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 
+	if !lc.started || lc.stopping {
+		// A Stop is in progress; adopting now would leave a lock without a processing loop.
+		return
+	}
+
 	path := lc.configuration.LockFileLocation
 	lf, err := lc.readLockfile()
 	if err != nil {
@@ -558,6 +579,10 @@ func (lc *StandardLockController) handleChanged() {
 func (lc *StandardLockController) handleRemoved() {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
+
+	if !lc.started || lc.stopping {
+		return
+	}
 
 	if !lc.lockedLocked() {
 		return

@@ -45,7 +45,7 @@ func TestWriteReadRoundTrip(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "locker.lock")
+			path := filepath.Join(lockDir(t), "locker.lock")
 			if err := tt.lf.WriteLockfile(path); err != nil {
 				t.Fatalf("WriteLockfile() error = %v", err)
 			}
@@ -72,7 +72,7 @@ func TestWriteLockfileAtomic(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := lockDir(t)
 			path := filepath.Join(dir, "locker.lock")
 			if tt.existing != nil {
 				if err := tt.existing.WriteLockfile(path); err != nil {
@@ -117,7 +117,7 @@ func TestWriteLockfileAtomic(t *testing.T) {
 }
 
 func TestWriteLockfileMissingDirectory(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "missing", "locker.lock")
+	path := filepath.Join(lockDir(t), "missing", "locker.lock")
 	if err := (LockFile{User: "alice"}).WriteLockfile(path); err == nil {
 		t.Fatal("WriteLockfile() error = nil, want error for missing directory")
 	}
@@ -139,7 +139,7 @@ func TestReadLockfileErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "locker.lock")
+			path := filepath.Join(lockDir(t), "locker.lock")
 			if tt.content != nil {
 				if err := os.WriteFile(path, []byte(*tt.content), 0o644); err != nil {
 					t.Fatalf("WriteFile() error = %v", err)
@@ -172,7 +172,7 @@ func TestReadLockfileLegacyFormat(t *testing.T) {
   "unlock_time": "0001-01-01T00:00:00Z",
   "unlock_on_exit": false
 }`
-	path := filepath.Join(t.TempDir(), "locker.lock")
+	path := filepath.Join(lockDir(t), "locker.lock")
 	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
@@ -197,7 +197,7 @@ func TestRemoveLockfile(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "locker.lock")
+			path := filepath.Join(lockDir(t), "locker.lock")
 			lf := LockFile{User: "alice"}
 			if tt.create {
 				if err := lf.WriteLockfile(path); err != nil {
@@ -217,3 +217,13 @@ func TestRemoveLockfile(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// lockDir returns a fresh directory with mode 0755, independent of the umask, so it passes CheckLockDir.
+func lockDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	return dir
+}

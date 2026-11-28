@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -67,7 +68,12 @@ type harness struct {
 func newHarness(t *testing.T, opts ...Option) *harness {
 	t.Helper()
 	clock := newFakeClock()
-	path := filepath.Join(t.TempDir(), "locker.lock")
+	dir := t.TempDir()
+	// Makes the directory pass the lockfile directory checks regardless of the umask.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	path := filepath.Join(dir, "locker.lock")
 	cfg := &config.Configuration{LockFileLocation: path}
 	all := append([]Option{WithClock(clock.Now), WithPollInterval(time.Millisecond)}, opts...)
 	lc := newStandardLockController(cfg, nil, all...)
@@ -480,6 +486,9 @@ func TestStartRestore(t *testing.T) {
 				if err := h.lc.Lock(&lock.LockFile{User: "bob"}); !errors.Is(err, ErrAlreadyLocked) {
 					t.Errorf("Lock() over restored lock error = %v, want ErrAlreadyLocked", err)
 				}
+				if tt.wantCorrupt && lf.Reason != CorruptLockReason {
+					t.Errorf("Status() reason = %q, want %q", lf.Reason, CorruptLockReason)
+				}
 				if err := h.lc.Unlock(); err != nil {
 					t.Fatalf("Unlock() of restored lock error = %v", err)
 				}
@@ -572,14 +581,20 @@ func TestStartRestoredLockResumesTimer(t *testing.T) {
 	})
 }
 
-func TestStartUnreadableLockfile(t *testing.T) {
+func TestStartUnsafeDirectory(t *testing.T) {
 	h := newHarness(t)
-	// A directory at the lockfile path cannot be read as a file and is not corrupt JSON.
-	if err := os.Mkdir(h.path, 0o755); err != nil {
-		t.Fatalf("Mkdir() error = %v", err)
+	dir := filepath.Dir(h.path)
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
 	}
-	if err := h.lc.Start(); err == nil {
-		t.Fatal("Start() error = nil, want error for unreadable lockfile")
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) // Lets t.TempDir clean up.
+
+	err := h.lc.Start()
+	if err == nil || !errors.Is(err, lock.ErrUnsafeLockDir) {
+		t.Fatalf("Start() error = %v, want ErrUnsafeLockDir", err)
+	}
+	if !strings.Contains(err.Error(), dir) {
+		t.Errorf("Start() error = %q, want it to name the directory", err)
 	}
 	// A failed Start leaves the controller untouched and can be retried.
 	h.lc.mu.Lock()
@@ -588,11 +603,166 @@ func TestStartUnreadableLockfile(t *testing.T) {
 	if started || locked || watching {
 		t.Fatalf("after failed Start: started=%v locked=%v watching=%v, want all false", started, locked, watching)
 	}
-	if err := os.Remove(h.path); err != nil {
-		t.Fatalf("Remove() error = %v", err)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
 	}
 	if err := h.lc.Start(); err != nil {
 		t.Fatalf("Start() retry error = %v", err)
+	}
+}
+
+func TestStartCreatesMissingDirectory(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.LockFileLocation = filepath.Join(filepath.Dir(h.path), "var", "lib", "locker", "locker.lock")
+	if err := h.lc.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	info, err := os.Stat(filepath.Dir(h.cfg.LockFileLocation))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("lockfile directory not created: %v", err)
+	}
+	if err := h.lc.Lock(&lock.LockFile{User: "alice"}); err != nil {
+		t.Fatalf("Lock() error = %v", err)
+	}
+}
+
+func TestStartUntrustedLockfile(t *testing.T) {
+	tests := []struct {
+		name       string
+		failOpen   bool
+		setup      func(t *testing.T, path string)
+		wantStatus lock.LockStatus
+		wantAside  bool
+	}{
+		{
+			name:       "group writable fail closed",
+			setup:      func(t *testing.T, path string) { writeMode(t, path, `{"user":"mallory","uid":1001}`, 0o664) },
+			wantStatus: lock.StatusLocked,
+		},
+		{
+			name:       "group writable fail open",
+			failOpen:   true,
+			setup:      func(t *testing.T, path string) { writeMode(t, path, `{"user":"mallory","uid":1001}`, 0o664) },
+			wantStatus: lock.StatusUnlocked,
+			wantAside:  true,
+		},
+		{
+			name: "fifo fail closed",
+			setup: func(t *testing.T, path string) {
+				if err := syscall.Mkfifo(path, 0o644); err != nil {
+					t.Fatalf("Mkfifo() error = %v", err)
+				}
+			},
+			wantStatus: lock.StatusLocked,
+		},
+		{
+			name: "symlink to /dev/zero fail open",
+			setup: func(t *testing.T, path string) {
+				if err := os.Symlink("/dev/zero", path); err != nil {
+					t.Fatalf("Symlink() error = %v", err)
+				}
+			},
+			failOpen:   true,
+			wantStatus: lock.StatusUnlocked,
+			wantAside:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.FailOpen = tt.failOpen
+			tt.setup(t, h.path)
+
+			withTimeout(t, func() {
+				if err := h.lc.Start(); err != nil {
+					t.Errorf("Start() error = %v", err)
+				}
+			})
+			st, lf := h.status(t)
+			if st != tt.wantStatus {
+				t.Fatalf("Status() = %v, want %v", st, tt.wantStatus)
+			}
+			if st == lock.StatusLocked {
+				// The planted holder is never reported; the reason carries no paths or parse details.
+				if lf.User != UnknownHolder || lf.Reason != CorruptLockReason {
+					t.Errorf("Status() = %q/%q, want %q/%q", lf.User, lf.Reason, UnknownHolder, CorruptLockReason)
+				}
+			}
+			if got := len(corruptCopies(t, h.path)) == 1; got != tt.wantAside {
+				t.Errorf("corrupt copy present = %v, want %v", got, tt.wantAside)
+			}
+		})
+	}
+}
+
+func TestLockDoesNotBlockOnFIFO(t *testing.T) {
+	h := newHarness(t)
+	if err := syscall.Mkfifo(h.path, 0o644); err != nil {
+		t.Fatalf("Mkfifo() error = %v", err)
+	}
+	var err error
+	withTimeout(t, func() { err = h.lc.Lock(&lock.LockFile{User: "bob"}) })
+	if !errors.Is(err, ErrAlreadyLocked) {
+		t.Fatalf("Lock() error = %v, want ErrAlreadyLocked", err)
+	}
+	// Status must not block either, which it would if mu were held by a stuck read.
+	withTimeout(t, func() { h.status(t) })
+}
+
+func TestWatcherEventsIgnoredWhenNotStarted(t *testing.T) {
+	tests := []struct {
+		name  string
+		event func(lc *StandardLockController)
+	}{
+		{name: "changed", event: (*StandardLockController).handleChanged},
+		{name: "removed", event: (*StandardLockController).handleRemoved},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			lf := lock.LockFile{User: "alice"}
+			if err := lf.WriteLockfile(h.path); err != nil {
+				t.Fatalf("WriteLockfile() error = %v", err)
+			}
+			// Simulates an event delivered after Stop has begun.
+			tt.event(h.lc)
+			if st, _ := h.status(t); st != lock.StatusUnlocked {
+				t.Errorf("Status() = %v, want unlocked: an event after Stop must not adopt a lock", st)
+			}
+			h.lc.mu.Lock()
+			running := h.lc.cancel != nil
+			h.lc.mu.Unlock()
+			if running {
+				t.Error("an event after Stop started a processing loop")
+			}
+		})
+	}
+}
+
+// withTimeout fails the test if fn does not return promptly.
+func withTimeout(t *testing.T, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation blocked")
+	}
+}
+
+func writeMode(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
 	}
 }
 

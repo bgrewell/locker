@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -48,12 +50,47 @@ type LockFile struct {
 
 // ReadLockfile reads a lockfile from disk and parses it into a LockFile struct.
 //
-// If the file does not exist the error from os.ReadFile is returned unwrapped, so callers can test it with
+// The lockfile lives in a location other users may be able to reach, so it is opened without following symlinks
+// and without blocking (a FIFO cannot stall the caller), and it is only trusted if it is a regular file owned by
+// root or the current effective uid (see WithTrustedOwners), is not writable by group or others, and sits in a
+// directory that passes CheckLockDir. Failing any of these returns an error wrapping ErrUntrustedLockfile. At most
+// MaxLockfileSize bytes are read; a larger file is corrupt. Because of this, a call never blocks on the file and
+// does a bounded amount of I/O.
+//
+// If the file does not exist the error from opening it is returned unwrapped, so callers can test it with
 // os.IsNotExist. If the file exists but cannot be decoded, the returned error wraps ErrCorruptLockfile.
-func ReadLockfile(path string) (*LockFile, error) {
-	data, err := os.ReadFile(path)
+func ReadLockfile(path string, opts ...TrustOption) (*LockFile, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: %s is a symlink", ErrUntrustedLockfile, path)
+		}
 		return nil, err
+	}
+	defer func() {
+		_ = f.Close() // Read-only descriptor; a close error cannot lose data.
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat lockfile: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file (%s)", ErrUntrustedLockfile, path, info.Mode().Type())
+	}
+	if reason := newTrustPolicy(opts).check(info); reason != "" {
+		return nil, fmt.Errorf("%w: %s: %s", ErrUntrustedLockfile, path, reason)
+	}
+	if err := CheckLockDir(filepath.Dir(path), opts...); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUntrustedLockfile, err)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxLockfileSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read lockfile: %w", err)
+	}
+	if len(data) > MaxLockfileSize {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrCorruptLockfile, path, MaxLockfileSize)
 	}
 
 	lockfile := &LockFile{}
