@@ -92,9 +92,9 @@ The CLI talks to `lockerd` over the unix socket `/run/locker/lockerd.sock`, whic
 | `locker unlock` | The lock holder and `root`; only `root` can clear an unreadable lockfile |
 | `locker status` | Anyone who can connect to the socket |
 
-Unlocking on logout (the default) and `--idle-time-unlock` need a login session to watch. lockerd uses the session `locker lock` runs in. When it runs outside one (a GNOME or KDE terminal, tmux or screen under the user manager, `systemd-run --user`), lockerd uses your display session, or your only open session. `sudo locker lock` uses the session sudo was run from, even though it belongs to you rather than root. If no session can be determined (cron, a service, several open sessions with no display session, or `su` into another user's session), lock with `--no-auto-unlock` without `--idle-time-unlock`, optionally with `--time-unlock` or `--until`.
+Unlocking on logout (the default) and `--idle-time-unlock` need a login session to watch. lockerd uses the session `locker lock` runs in. When it runs outside one (a GNOME or KDE terminal, tmux or screen under the user manager, `systemd-run --user`), lockerd uses your display session, or your only open session. `sudo locker lock` uses the session sudo was run from, even though it belongs to you rather than root; run from a desktop terminal or tmux, it uses your display session or your only open session. If no session can be determined (cron, a service, several open sessions with no display session, or `su` into another user's session), lock with `--no-auto-unlock` without `--idle-time-unlock`, optionally with `--time-unlock` or `--until`.
 
-If the `locker` group does not exist, lockerd logs a warning and only `root` can use the CLI. If the group cannot be looked up yet when lockerd starts (for example SSSD is not ready), lockerd serves a root-only socket, keeps retrying in the background, and opens the socket to the group once the group resolves.
+If the `locker` group cannot be found when lockerd starts, lockerd serves a root-only socket and logs a warning. It keeps looking the group up in the background and opens the socket to the group once it resolves. Lookup failures (for example SSSD down) are retried until lockerd stops. A plain "not found" is retried for the first three minutes, because SSSD that is not ready yet at boot answers the same way. After that, lockerd logs that the group does not exist and stops retrying; create the group and restart lockerd.
 
 ```text
 Commands:
@@ -196,6 +196,11 @@ Session state comes from systemd-logind (`loginctl show-session`):
 - If a session cannot be checked (for example, logind is unavailable), the error is logged and the lock is **kept**.
 
 lockerd logs to stderr (the journal under systemd) at the configured `log_level`, with one line per lock, unlock and automatic unlock naming the holder and the cause.
+
+### Known Limitations
+
+- **Locks taken outside a login session.** When `locker lock` runs in no login session at all (cron, a systemd service), lockerd still falls back to the user's display session, or their only open session. A cron job of a user who is logged in on the desktop therefore takes a lock that unlocks when that desktop session ends, or after the idle time measured on it. Use `--no-auto-unlock` without `--idle-time-unlock` in such jobs.
+- **Helper programs in standard locations only.** lockerd runs `getent`, `id`, `loginctl` and `dbus-send` only from `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, ignoring its `PATH`. On systems that install them elsewhere (NixOS, Guix and other non-FHS layouts) these lookups fail. Users and groups then cannot be resolved, so only root can lock, and sessions and email addresses cannot be looked up.
 
 ### Locker CLI (detailed)
 
