@@ -13,6 +13,8 @@ Please note that Locker is not intended to replace or enhance any native securit
 
 1. [Features](#features)  
 2. [Installation](#installation)  
+   - [Uninstalling](#uninstalling)  
+   - [Locked out?](#locked-out)  
 3. [Usage](#usage)  
    - [Locker CLI](#locker-cli)  
    - [Lock/Unlock Examples](#lockunlock-examples)  
@@ -45,25 +47,117 @@ Please note that Locker is not intended to replace or enhance any native securit
 
 ## Installation
 
-### Quick Install Script
+Locker runs on Linux with systemd and is released for `amd64`. Every install
+method needs root.
 
-You can install **Locker** on most Debian/Ubuntu-based systems using the following command:
+### Quick Install
 
-    curl -sL https://bgrewell.github.io/locker/install.sh | sudo bash
+    curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash
 
-This script will:
+To install a specific release instead of the latest one:
 
-1. Download the latest release artifacts from GitHub.  
-2. Install binaries to `/opt/locker/bin`.  
-3. Configure the PAM module.  
-4. Set up and enable the `lockerd.service` systemd service.  
-5. Create handy symlinks: `locker`, `lock`, and `unlock`.
+    curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash -s -- --version v1.0.0
 
-**Note**: The install script may require you to have certain prerequisites (e.g., `curl`). If you run into issues, please make sure your system is up-to-date and has `curl` installed.
+### Verified Install
+
+The installer checks the release archive against the release's `checksums.txt`
+(SHA-256) before it installs anything. If you would rather read the script
+before running it, download it from the release first:
+
+    VERSION=v1.0.0
+    curl -fsSLO https://github.com/bgrewell/locker/releases/download/$VERSION/locker_${VERSION#v}_linux_amd64.tar.gz
+    curl -fsSLO https://github.com/bgrewell/locker/releases/download/$VERSION/checksums.txt
+    sha256sum --ignore-missing -c checksums.txt
+    mkdir locker && tar -xzf locker_${VERSION#v}_linux_amd64.tar.gz -C locker
+    less locker/scripts/install.sh
+    sudo locker/scripts/install.sh --from-dir locker
 
 ### From Source
 
-If you prefer to install from source, jump to the [Development](#development) section for build instructions.
+Building needs Go, a C compiler and the libpam headers
+(`sudo apt-get install -y gcc libpam0g-dev` on Debian/Ubuntu,
+`sudo dnf install -y gcc pam-devel` on Fedora/RHEL). Then:
+
+    git clone https://github.com/bgrewell/locker.git
+    cd locker
+    make dist
+    sudo build/dist/scripts/install.sh --from-dir build/dist
+
+This is also the way to install on architectures other than `amd64`.
+
+### What the Installer Does
+
+In this order, stopping at the first error:
+
+1. Installs `locker` and `lockerd` to `/opt/locker/bin`, plus the `/usr/local/bin/locker`
+   symlink and the `lock` and `unlock` shortcuts.
+2. Installs `pam_locker.so` into the PAM module directory (the one holding `pam_unix.so`)
+   and checks that it is a shared object exporting the PAM entry points.
+3. Installs `/etc/locker/config.yaml` (root, `0644`). An existing config is never
+   overwritten; the new default is written to `config.yaml.new` instead.
+4. Creates `/var/lib/locker` (root, `0755`), where the lock file lives.
+5. Creates the `locker` system group.
+6. Installs, enables and starts `lockerd.service`, and checks that it is running.
+7. Only then edits `/etc/pam.d/sshd`, after backing it up to
+   `/etc/pam.d/sshd.locker-backup.<timestamp>`. It adds these two lines and verifies
+   that each is present exactly once; if anything fails, the backup is restored:
+
+       account    required     pam_locker.so
+       session    optional     pam_locker.so
+
+   The `account` line goes first in the account stack and enforces the lock. It must
+   be `required`: under `optional` or `sufficient`, an error in the module would let
+   the login through. The `session` line goes after `@include common-session` and
+   only shows a warning to users who may log in while the system is locked.
+
+Running the installer again upgrades in place and does not add the PAM lines twice.
+Run `install.sh --help` for all options.
+
+> **Keep a root shell open.** After installing, open a new SSH session from another
+> terminal and check that you can still log in before closing the shell you
+> installed from.
+
+### Who Can Lock
+
+Only root and members of the `locker` group may lock the system. Add users with:
+
+    sudo usermod -aG locker <user>
+
+They need to log in again for the new group to take effect.
+
+### Other Login Services
+
+Only SSH logins (`/etc/pam.d/sshd`) are restricted. Console, display-manager and `su`
+logins are not. To restrict another service, add the same two lines to its file in
+`/etc/pam.d` (for example `/etc/pam.d/login`): the `account` line before the first
+`account` rule or `@include common-account`, and the `session` line after
+`@include common-session`. Keep a root shell open while you test it.
+
+### Uninstalling
+
+    sudo /opt/locker/uninstall.sh
+
+This removes the `pam_locker` lines from every file in `/etc/pam.d` (each changed
+file is backed up first), stops and disables `lockerd`, and removes the unit, the
+binaries, the shortcuts and the PAM module. It keeps `/etc/locker`,
+`/var/lib/locker` and the `locker` group; add `--purge` to remove the config and
+state, and `--remove-group` to delete the group. Running it again is safe.
+
+### Locked Out?
+
+- **Root can always log in.** Use the console, a cloud provider's serial console, or
+  any root session you still have.
+- **Release the lock:** run `sudo locker unlock`. If `lockerd` is not running, delete
+  the lock file as root: `rm /var/lib/locker/locker.lock`.
+- **Bypass users and groups:** users in `bypass_users` and members of `bypass_groups` in
+  `/etc/locker/config.yaml` may always log in (they see a warning while the system is
+  locked). Without a config file the defaults are `root` and the `sudo`, `admin` and
+  `wheel` groups. The file must be owned by root and not writable by group or others,
+  otherwise it is ignored and the defaults apply.
+- **Disable the module:** as root, delete the `pam_locker.so` lines from
+  `/etc/pam.d/sshd` (and any other file you added them to), or run
+  `/opt/locker/uninstall.sh`. PAM rereads these files on every login, so no restart is
+  needed.
 
 ---
 
@@ -282,21 +376,20 @@ This will compile:
 
 ### Compile API
 
-If you make changes to the protobuf definitions or need to regenerate the gRPC stubs, install the protoc plug-ins:
-
-    go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-
-Then compile the proto definitions:
+If you change the protobuf definitions, regenerate the gRPC stubs with:
 
     make proto
+
+This needs `protoc` and installs the pinned `protoc-gen-go` and `protoc-gen-go-grpc`
+versions into `bin/tools`. A plain `make` never regenerates them.
 
 
 ### Unit Testing
 
 Locker’s code can be tested with:
 
-    go test ./...
+    make test          # go test -race ./..., including the install script tests
+    make lint          # golangci-lint, plus shellcheck when it is installed
 
 ### End-to-End (Functional) Tests
 
