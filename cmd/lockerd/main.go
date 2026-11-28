@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 	locker "locker/api/go"
 	"locker/internal/config"
+	"locker/pkg/controller"
 	"locker/pkg/server"
 	"net"
 )
@@ -45,6 +46,19 @@ func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, 
 	return server
 }
 
+// RegisterControllerLifecycle starts the lock controller (restoring any lock left on disk) when the application
+// starts and stops its background loops when the application stops.
+func RegisterControllerLifecycle(lc fx.Lifecycle, ctrl controller.LockController) {
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			return ctrl.Start()
+		},
+		OnStop: func(ctx context.Context) error {
+			return ctrl.Stop()
+		},
+	})
+}
+
 // NewLogger returns a new instance of the zap.Logger
 func NewLogger() (*zap.Logger, error) {
 	zapCFG := zap.NewDevelopmentConfig()
@@ -67,9 +81,12 @@ func main() {
 		fx.Provide(
 			NewLogger,
 			LoadConfig,
+			controller.NewLockController,
 			server.NewLockerServiceServer,
 			NewGRPCServer,
 		),
+		// The controller hook is registered first so it starts before, and stops after, the gRPC server.
+		fx.Invoke(RegisterControllerLifecycle),
 		fx.Invoke(func(s *grpc.Server) {}),
 	).Run()
 

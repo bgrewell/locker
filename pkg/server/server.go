@@ -1,13 +1,18 @@
+// Package server implements the LockerService gRPC API on top of a controller.LockController.
 package server
 
 import (
 	"context"
+	"errors"
+	"time"
+
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	locker "locker/api/go"
-	"locker/internal/config"
 	"locker/internal/lock"
 	"locker/pkg/controller"
-	"time"
 )
 
 // LockerServiceServerImpl implements the generated LockerServiceServer interface.
@@ -18,16 +23,55 @@ type LockerServiceServerImpl struct {
 	// Use your LockController to handle operations.
 	ctrl controller.LockController
 	log  *zap.Logger
+	now  func() time.Time
 }
 
-// NewLockerServiceServer creates a new gRPC server implementation,
-// wiring in the controller.
-func NewLockerServiceServer(cfg *config.Configuration, log *zap.Logger) locker.LockerServiceServer {
-	ctrl := controller.NewLockController(cfg, log)
-	// TODO: Check if the lockfile exists when we start (i.e. after a reboot) and restore the lock
-	return &LockerServiceServerImpl{
+// Option configures optional dependencies of a LockerServiceServerImpl.
+type Option func(*LockerServiceServerImpl)
+
+// WithClock sets the clock used to stamp LockedAt and compute unlock times. A nil clock is ignored.
+func WithClock(now func() time.Time) Option {
+	return func(s *LockerServiceServerImpl) {
+		if now != nil {
+			s.now = now
+		}
+	}
+}
+
+// NewLockerServiceServer creates a new gRPC server implementation backed by ctrl. The controller's lifecycle
+// (Start/Stop) is owned by the caller.
+func NewLockerServiceServer(ctrl controller.LockController, log *zap.Logger, opts ...Option) locker.LockerServiceServer {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	s := &LockerServiceServerImpl{
 		ctrl: ctrl,
 		log:  log,
+		now:  time.Now,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+// toStatus converts a controller error into a gRPC status error. Precondition failures (already locked, not
+// locked) map to codes.FailedPrecondition, invalid requests to codes.InvalidArgument and everything else to
+// codes.Internal.
+func toStatus(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	switch {
+	case errors.Is(err, controller.ErrAlreadyLocked), errors.Is(err, controller.ErrNotLocked):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, controller.ErrInvalidLock):
+		return status.Error(codes.InvalidArgument, err.Error())
+	default:
+		return status.Error(codes.Internal, err.Error())
 	}
 }
 
@@ -35,9 +79,10 @@ func NewLockerServiceServer(cfg *config.Configuration, log *zap.Logger) locker.L
 func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequest) (*locker.LockResponse, error) {
 	s.log.Info("Lock RPC called", zap.Any("request", req))
 
+	now := s.now()
 	unlockTime := time.Time{}
 	if req.UnlockTime != nil && req.UnlockTime.AsDuration() > 0 {
-		unlockTime = time.Now().Add(req.UnlockTime.AsDuration())
+		unlockTime = now.Add(req.UnlockTime.AsDuration())
 	}
 
 	lf := &lock.LockFile{
@@ -52,11 +97,13 @@ func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequ
 		UnlockOnIdle:  req.UnlockAfterIdle.AsDuration(),
 		AllowedUsers:  req.AllowedUsers,
 		AllowedGroups: req.AllowedGroups,
+		LockedAt:      now,
 	}
 
 	err := s.ctrl.Lock(lf)
 	if err != nil {
-		return nil, err
+		s.log.Info("Lock RPC refused", zap.Error(err))
+		return nil, toStatus(err)
 	}
 
 	return &locker.LockResponse{
@@ -71,7 +118,8 @@ func (s *LockerServiceServerImpl) Unlock(ctx context.Context, req *locker.Unlock
 
 	err := s.ctrl.Unlock()
 	if err != nil {
-		return nil, err
+		s.log.Info("Unlock RPC refused", zap.Error(err))
+		return nil, toStatus(err)
 	}
 
 	return &locker.UnlockResponse{
@@ -86,15 +134,19 @@ func (s *LockerServiceServerImpl) Status(ctx context.Context, req *locker.Status
 
 	lockStatus, lockfile, err := s.ctrl.Status()
 	if err != nil {
-		return nil, err
+		return nil, toStatus(err)
 	}
 
 	s.log.Info("Status RPC called", zap.Any("lockStatus", lockStatus), zap.Any("lockfile", lockfile))
-	if lockStatus == lock.StatusUnlocked {
+	switch lockStatus {
+	case lock.StatusUnlocked:
 		return &locker.StatusResponse{
 			State: locker.StatusResponse_LockState(lockStatus),
 		}, nil
-	} else if lockStatus == lock.StatusLocked {
+	case lock.StatusLocked:
+		if lockfile == nil {
+			return nil, status.Error(codes.Internal, "controller reported locked without a lockfile")
+		}
 		return &locker.StatusResponse{
 			State:           locker.StatusResponse_LockState(lockStatus),
 			User:            lockfile.User,
@@ -108,7 +160,7 @@ func (s *LockerServiceServerImpl) Status(ctx context.Context, req *locker.Status
 			UnlockTime:      nil, //TODO: convert unlock time to a duration based on the time from now till unlock
 			UnlockAfterIdle: nil, // TODO: Populate with the UnlockAFterIdle value
 		}, nil
-	} else {
+	default:
 		return &locker.StatusResponse{State: locker.StatusResponse_UNKNOWN}, nil
 	}
 }
@@ -135,10 +187,7 @@ func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRe
 
 	email, err := s.ctrl.GetUserEmail(req.Username)
 	if err != nil {
-		return &locker.EmailResponse{
-			Email: "",
-			Found: false,
-		}, err
+		return nil, toStatus(err)
 	}
 
 	return &locker.EmailResponse{
