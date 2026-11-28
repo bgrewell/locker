@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -60,27 +59,17 @@ type LockFile struct {
 // If the file does not exist the error from opening it is returned unwrapped, so callers can test it with
 // os.IsNotExist. If the file exists but cannot be decoded, the returned error wraps ErrCorruptLockfile.
 func ReadLockfile(path string, opts ...TrustOption) (*LockFile, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	f, reason, err := newTrustPolicy(opts).openTrusted(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("%w: %s is a symlink", ErrUntrustedLockfile, path)
-		}
 		return nil, err
+	}
+	if reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrUntrustedLockfile, reason)
 	}
 	defer func() {
 		_ = f.Close() // Read-only descriptor; a close error cannot lose data.
 	}()
 
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat lockfile: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file (%s)", ErrUntrustedLockfile, path, info.Mode().Type())
-	}
-	if reason := newTrustPolicy(opts).check(info); reason != "" {
-		return nil, fmt.Errorf("%w: %s: %s", ErrUntrustedLockfile, path, reason)
-	}
 	if err := CheckLockDir(filepath.Dir(path), opts...); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUntrustedLockfile, err)
 	}
