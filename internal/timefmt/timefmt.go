@@ -4,6 +4,7 @@ package timefmt
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -13,6 +14,10 @@ import (
 func Duration(d time.Duration) string {
 	if d < 0 {
 		d = -d
+		if d < 0 {
+			// Negating math.MinInt64 overflows; clamps to the largest duration.
+			d = time.Duration(math.MaxInt64)
+		}
 	}
 	days := d / (24 * time.Hour)
 	d -= days * 24 * time.Hour

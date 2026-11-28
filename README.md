@@ -103,7 +103,7 @@ Lock flags:
 Status flags:
       --json                     Print the status as JSON
 
-Global flags:
+Global flags (place them after the command, e.g. `locker status -v`):
   -v, --verbose                  Print diagnostic notes to stderr
   -h, --help                     Show help for locker or for a command
   -V, --version                  Show version information

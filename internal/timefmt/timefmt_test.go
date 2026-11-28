@@ -1,6 +1,7 @@
 package timefmt
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -20,6 +21,7 @@ func TestDuration(t *testing.T) {
 		{name: "hours and minutes", d: time.Hour + 5*time.Minute, want: "1h 5m"},
 		{name: "day", d: 24 * time.Hour, want: "1d"},
 		{name: "days and hours", d: 76*time.Hour + 30*time.Minute, want: "3d 4h"},
+		{name: "min int64 clamps", d: time.Duration(math.MinInt64), want: "106751d 23h"},
 		{name: "negative", d: -90 * time.Minute, want: "1h 30m"},
 	}
 	for _, tt := range tests {
