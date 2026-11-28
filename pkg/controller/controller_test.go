@@ -717,6 +717,7 @@ func TestWatcherEventsIgnoredWhenNotStarted(t *testing.T) {
 	}{
 		{name: "changed", event: (*StandardLockController).handleChanged},
 		{name: "removed", event: (*StandardLockController).handleRemoved},
+		{name: "attributes changed", event: (*StandardLockController).handleAttribChanged},
 	}
 
 	for _, tt := range tests {
@@ -756,13 +757,19 @@ func withTimeout(t *testing.T, fn func()) {
 	}
 }
 
+// writeMode writes content to path with the given mode. The file is prepared under a temporary name and renamed
+// into place, so a running watcher never sees it with partial content or the wrong mode.
 func writeMode(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	tmp := path + ".writemode-tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
-	if err := os.Chmod(path, mode); err != nil {
+	if err := os.Chmod(tmp, mode); err != nil {
 		t.Fatalf("Chmod() error = %v", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("Rename() error = %v", err)
 	}
 }
 
