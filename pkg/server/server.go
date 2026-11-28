@@ -57,8 +57,9 @@ func NewLockerServiceServer(ctrl controller.LockController, log *zap.Logger, opt
 
 // toStatus converts a controller error into a gRPC status error. Precondition failures (already locked, not
 // locked) map to codes.FailedPrecondition, invalid requests to codes.InvalidArgument and everything else to
-// codes.Internal.
-func toStatus(err error) error {
+// codes.Internal. Internal errors are logged in full and returned with a generic message so that file paths and
+// other daemon internals are not exposed to clients.
+func (s *LockerServiceServerImpl) toStatus(rpc string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -71,13 +72,31 @@ func toStatus(err error) error {
 	case errors.Is(err, controller.ErrInvalidLock):
 		return status.Error(codes.InvalidArgument, err.Error())
 	default:
-		return status.Error(codes.Internal, err.Error())
+		s.log.Error("RPC failed", zap.String("rpc", rpc), zap.Error(err))
+		return status.Error(codes.Internal, "internal error; see the lockerd log for details")
 	}
+}
+
+// validateLockRequest checks the client-supplied fields that a lock cannot work without.
+func validateLockRequest(req *locker.LockRequest) error {
+	if req == nil {
+		return status.Error(codes.InvalidArgument, "missing lock request")
+	}
+	if req.User == "" {
+		return status.Error(codes.InvalidArgument, "user is required")
+	}
+	if req.Uid < 0 {
+		return status.Errorf(codes.InvalidArgument, "uid must not be negative, got %d", req.Uid)
+	}
+	return nil
 }
 
 // Implement the Lock RPC. You can access fields from req to perform the actual lock.
 func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequest) (*locker.LockResponse, error) {
 	s.log.Info("Lock RPC called", zap.Any("request", req))
+	if err := validateLockRequest(req); err != nil {
+		return nil, err
+	}
 
 	now := s.now()
 	unlockTime := time.Time{}
@@ -103,7 +122,7 @@ func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequ
 	err := s.ctrl.Lock(lf)
 	if err != nil {
 		s.log.Info("Lock RPC refused", zap.Error(err))
-		return nil, toStatus(err)
+		return nil, s.toStatus("Lock", err)
 	}
 
 	return &locker.LockResponse{
@@ -119,7 +138,7 @@ func (s *LockerServiceServerImpl) Unlock(ctx context.Context, req *locker.Unlock
 	err := s.ctrl.Unlock()
 	if err != nil {
 		s.log.Info("Unlock RPC refused", zap.Error(err))
-		return nil, toStatus(err)
+		return nil, s.toStatus("Unlock", err)
 	}
 
 	return &locker.UnlockResponse{
@@ -134,7 +153,7 @@ func (s *LockerServiceServerImpl) Status(ctx context.Context, req *locker.Status
 
 	lockStatus, lockfile, err := s.ctrl.Status()
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, s.toStatus("Status", err)
 	}
 
 	s.log.Info("Status RPC called", zap.Any("lockStatus", lockStatus), zap.Any("lockfile", lockfile))
@@ -187,7 +206,7 @@ func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRe
 
 	email, err := s.ctrl.GetUserEmail(req.Username)
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, s.toStatus("Email", err)
 	}
 
 	return &locker.EmailResponse{

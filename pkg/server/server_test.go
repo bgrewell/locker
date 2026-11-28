@@ -65,8 +65,13 @@ func TestToStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := status.Code(toStatus(tt.err)); got != tt.wantCode {
-				t.Errorf("toStatus() code = %v, want %v", got, tt.wantCode)
+			srv := NewLockerServiceServer(&fakeController{}, nil).(*LockerServiceServerImpl)
+			got := srv.toStatus("Test", tt.err)
+			if code := status.Code(got); code != tt.wantCode {
+				t.Errorf("toStatus() code = %v, want %v", code, tt.wantCode)
+			}
+			if tt.wantCode == codes.Internal && strings.Contains(status.Convert(got).Message(), tt.err.Error()) {
+				t.Errorf("toStatus() leaked internal detail: %q", status.Convert(got).Message())
 			}
 		})
 	}
@@ -114,11 +119,40 @@ func TestLock(t *testing.T) {
 			wantMsg:  "already locked by alice (uid 1000)",
 		},
 		{
-			name:     "write failure",
+			name:     "corrupt lockfile",
+			req:      &locker.LockRequest{User: "bob", Uid: 1001},
+			lockErr:  &controller.AlreadyLockedError{Corrupt: true},
+			wantCode: codes.FailedPrecondition,
+			wantMsg:  "unreadable lockfile",
+		},
+		{
+			name:     "write failure is not leaked",
 			req:      &locker.LockRequest{User: "alice"},
-			lockErr:  errors.New("write lockfile: read-only file system"),
+			lockErr:  errors.New("write lockfile: /var/lock/locker.lock: read-only file system"),
 			wantCode: codes.Internal,
-			wantMsg:  "read-only file system",
+			wantMsg:  "internal error",
+		},
+		{
+			name:     "nil request",
+			req:      nil,
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name:     "empty user",
+			req:      &locker.LockRequest{Uid: 1000},
+			wantCode: codes.InvalidArgument,
+			wantMsg:  "user is required",
+		},
+		{
+			name:     "negative uid",
+			req:      &locker.LockRequest{User: "alice", Uid: -1},
+			wantCode: codes.InvalidArgument,
+			wantMsg:  "uid must not be negative",
+		},
+		{
+			name:     "uid zero allowed",
+			req:      &locker.LockRequest{User: "root", Uid: 0},
+			wantCode: codes.OK,
 		},
 	}
 
@@ -137,6 +171,9 @@ func TestLock(t *testing.T) {
 			if tt.wantCode != codes.OK {
 				if resp != nil {
 					t.Errorf("Lock() response = %v, want nil on error", resp)
+				}
+				if tt.wantCode == codes.InvalidArgument && ctrl.locked != nil {
+					t.Error("controller Lock was called for an invalid request")
 				}
 				return
 			}
@@ -250,7 +287,7 @@ func TestEmail(t *testing.T) {
 		wantEmail string
 	}{
 		{name: "found", ctrl: &fakeController{email: "alice@example.com"}, wantEmail: "alice@example.com"},
-		{name: "lookup failure", ctrl: &fakeController{emailErr: errors.New("no email")}, wantCode: codes.Internal},
+		{name: "lookup failure", ctrl: &fakeController{emailErr: errors.New("failed to run dbus-send: secret detail")}, wantCode: codes.Internal},
 	}
 
 	for _, tt := range tests {
@@ -259,6 +296,9 @@ func TestEmail(t *testing.T) {
 			resp, err := srv.Email(context.Background(), &locker.EmailRequest{Username: "alice"})
 			if got := status.Code(err); got != tt.wantCode {
 				t.Fatalf("Email() code = %v, want %v (err = %v)", got, tt.wantCode, err)
+			}
+			if err != nil && strings.Contains(status.Convert(err).Message(), "secret detail") {
+				t.Errorf("Email() leaked internal detail: %q", status.Convert(err).Message())
 			}
 			if resp.GetEmail() != tt.wantEmail || resp.GetFound() != (tt.wantEmail != "") {
 				t.Errorf("Email() = %q/%v, want %q", resp.GetEmail(), resp.GetFound(), tt.wantEmail)
