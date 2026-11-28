@@ -738,8 +738,9 @@ func cloneLockfile(lf *lock.LockFile) *lock.LockFile {
 	return &cp
 }
 
-// GetUserEmail attempts to obtain the user's email by invoking dbus-send.
-// It executes the command and parses its output for a valid email address.
+// GetUserEmail asks SSSD's InfoPipe for the mail attribute of userName with dbus-send and returns the first
+// address in the reply. lockerd runs as root, so dbus-send is run directly rather than through sudo, which would
+// also be blocked by the unit's NoNewPrivileges setting.
 func (lc *StandardLockController) GetUserEmail(userName string) (string, error) {
 
 	// Validate the username to allow only letters, digits, underscores, and hyphens.
@@ -748,7 +749,7 @@ func (lc *StandardLockController) GetUserEmail(userName string) (string, error) 
 		return "", errors.New("invalid username format")
 	}
 
-	cmd := exec.Command("sudo", "dbus-send",
+	cmd := exec.Command("dbus-send",
 		"--print-reply",
 		"--system",
 		"--dest=org.freedesktop.sssd.infopipe",
