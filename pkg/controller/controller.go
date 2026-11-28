@@ -82,6 +82,11 @@ type StandardLockController struct {
 
 	// wg tracks every background goroutine so Stop can wait for them.
 	wg sync.WaitGroup
+
+	// checkErrMu guards checkErrs, the last error reported by each session check, which keeps a persistent
+	// failure from logging a warning on every poll.
+	checkErrMu sync.Mutex
+	checkErrs  map[string]string
 }
 
 // NewLockController returns a LockController that stores its lockfile at configuration.LockFileLocation.
@@ -192,6 +197,7 @@ func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 		return fmt.Errorf("write lockfile: %w", err)
 	}
 	lc.lockfile = next
+	lc.log.Info("lock acquired", append([]zap.Field{zap.String("event", "lock")}, lockFields(next)...)...)
 	lc.startLoopsLocked()
 	return nil
 }
@@ -205,7 +211,41 @@ func (lc *StandardLockController) Unlock() error {
 	if !lc.lockedLocked() {
 		return ErrNotLocked
 	}
-	return lc.unlockLocked()
+	holder := lc.holderLocked()
+	if err := lc.unlockLocked(); err != nil {
+		return err
+	}
+	lc.log.Info("lock released", zap.String("event", "unlock"), zap.String("cause", "requested"),
+		zap.String("holder", holder))
+	return nil
+}
+
+// holderLocked returns the user holding the current lock, or UnknownHolder for an unreadable lockfile. The caller
+// must hold lc.mu.
+func (lc *StandardLockController) holderLocked() string {
+	if lc.lockfile != nil {
+		return lc.lockfile.User
+	}
+	return UnknownHolder
+}
+
+// lockFields returns the structured log fields describing lf.
+func lockFields(lf *lock.LockFile) []zap.Field {
+	fields := []zap.Field{
+		zap.String("holder", lf.User),
+		zap.Int("uid", lf.UID),
+		zap.String("reason", lf.Reason),
+		zap.String("session", lf.Session),
+		zap.String("tty", lf.TTY),
+		zap.Bool("unlock_on_exit", lf.UnlockOnExit),
+		zap.Duration("unlock_on_idle", lf.UnlockOnIdle),
+		zap.Strings("allowed_users", lf.AllowedUsers),
+		zap.Strings("allowed_groups", lf.AllowedGroups),
+	}
+	if !lf.UnlockTime.IsZero() {
+		fields = append(fields, zap.Time("unlock_time", lf.UnlockTime))
+	}
+	return fields
 }
 
 // Status returns the current lock status and a copy of the current lockfile. While the system is held by an
@@ -310,16 +350,16 @@ func (lc *StandardLockController) restoreLocked() error {
 
 	lc.lockfile = lf
 	if !lf.UnlockTime.IsZero() && !lc.now().Before(lf.UnlockTime) {
-		lc.log.Info("restored lock has expired; unlocking",
-			zap.String("user", lf.User), zap.Time("unlock_time", lf.UnlockTime))
 		err := lc.unlockLocked()
 		if err == nil {
+			lc.log.Info("lock released", zap.String("event", "auto_unlock"), zap.String("cause", "unlock time reached"),
+				zap.String("holder", lf.User), zap.Time("unlock_time", lf.UnlockTime))
 			return nil
 		}
 		// Keeps the lock and lets the processing loop retry, so memory and disk stay in agreement.
 		lc.log.Error("failed to unlock expired lock; retrying", zap.Error(err))
 	} else {
-		lc.log.Info("restored existing lock", zap.String("user", lf.User), zap.Int("uid", lf.UID))
+		lc.log.Info("restored existing lock", append([]zap.Field{zap.String("event", "restore")}, lockFields(lf)...)...)
 	}
 	lc.startLoopsLocked()
 	return nil
@@ -447,15 +487,20 @@ func (lc *StandardLockController) evaluate(ctx context.Context, gen uint64) bool
 		return false
 	}
 
-	lc.log.Info("unlocking system", zap.String("reason", reason), zap.String("user", snapshot.User))
 	if err := lc.unlockLocked(); err != nil {
-		lc.log.Error("failed to unlock system; retrying", zap.String("reason", reason), zap.Error(err))
+		lc.log.Error("failed to unlock system; retrying", zap.String("cause", reason), zap.Error(err))
 		return false
 	}
+	lc.log.Info("lock released", zap.String("event", "auto_unlock"), zap.String("cause", reason),
+		zap.String("holder", snapshot.User), zap.String("session", snapshot.Session))
 	return true
 }
 
 // unlockReason returns why lf should be unlocked now, or an empty string if it should stay locked.
+//
+// A session check that fails never unlocks: the error is logged and the lock is kept, so a broken or unavailable
+// session checker fails closed. A failure is logged as a warning when it first occurs or changes, and at debug
+// level while it persists.
 func (lc *StandardLockController) unlockReason(ctx context.Context, lf lock.LockFile) string {
 	now := lc.now()
 
@@ -465,23 +510,50 @@ func (lc *StandardLockController) unlockReason(ctx context.Context, lf lock.Lock
 
 	if lf.UnlockOnIdle > 0 {
 		since, err := lc.sessions.IdleSince(ctx, lf)
-		if err != nil {
-			lc.log.Warn("failed to check session idle time", zap.String("session", lf.Session), zap.Error(err))
-		} else if !since.IsZero() && now.Sub(since) >= lf.UnlockOnIdle {
+		lc.reportCheck("idle", lf, err)
+		if err == nil && !since.IsZero() && now.Sub(since) >= lf.UnlockOnIdle {
 			return "idle time exceeded"
 		}
 	}
 
 	if lf.UnlockOnExit {
 		ended, err := lc.sessions.SessionEnded(ctx, lf)
-		if err != nil {
-			lc.log.Warn("failed to check session state", zap.String("session", lf.Session), zap.Error(err))
-		} else if ended {
+		lc.reportCheck("exit", lf, err)
+		if err == nil && ended {
 			return "session exited"
 		}
 	}
 
 	return ""
+}
+
+// reportCheck logs the outcome of the session check named kind for lf.
+func (lc *StandardLockController) reportCheck(kind string, lf lock.LockFile, err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+
+	lc.checkErrMu.Lock()
+	prev := lc.checkErrs[kind]
+	if lc.checkErrs == nil {
+		lc.checkErrs = map[string]string{}
+	}
+	lc.checkErrs[kind] = msg
+	lc.checkErrMu.Unlock()
+
+	switch {
+	case err == nil:
+		if prev != "" {
+			lc.log.Info("session check recovered", zap.String("check", kind), zap.String("session", lf.Session))
+		}
+	case msg != prev:
+		lc.log.Warn("session check failed; keeping the lock", zap.String("check", kind),
+			zap.String("holder", lf.User), zap.String("session", lf.Session), zap.Error(err))
+	default:
+		lc.log.Debug("session check still failing; keeping the lock", zap.String("check", kind),
+			zap.String("session", lf.Session), zap.Error(err))
+	}
 }
 
 // newWatcher returns a watcher on the lockfile's directory. The directory is watched rather than the file because
