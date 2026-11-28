@@ -23,6 +23,7 @@ import "C"
 import (
 	"fmt"
 	"log/syslog"
+	"sync"
 	"unsafe"
 
 	"locker/internal/access"
@@ -33,46 +34,74 @@ const syslogTag = "pam_locker"
 
 // moduleLogger sends module diagnostics to syslog. It never writes to the
 // host process's stdout or stderr, and silently discards messages when syslog
-// is unavailable.
+// is unavailable. The syslog connection is only opened when the first message
+// is written, so PAM calls that log nothing never dial /dev/log.
 type moduleLogger struct {
-	w     *syslog.Writer
-	debug bool
+	mu     sync.Mutex
+	w      *syslog.Writer
+	dialed bool
+	debug  bool
 }
 
-// newLogger opens a syslog connection for one PAM call. Debug messages are
-// only emitted when debug is true.
+// newLogger returns a logger for one PAM call. Debug messages are only
+// emitted when debug is true.
 func newLogger(debug bool) *moduleLogger {
-	w, err := syslog.New(syslog.LOG_AUTHPRIV|syslog.LOG_NOTICE, syslogTag)
-	if err != nil {
-		w = nil
-	}
-	return &moduleLogger{w: w, debug: debug}
+	return &moduleLogger{debug: debug}
 }
 
-// Close releases the syslog connection.
+// writer returns the syslog writer, opening it on first use. It returns nil
+// when syslog is unavailable; the dial is attempted at most once. The caller
+// must hold l.mu.
+func (l *moduleLogger) writer() *syslog.Writer {
+	if !l.dialed {
+		l.dialed = true
+		w, err := syslog.New(syslog.LOG_AUTHPRIV|syslog.LOG_NOTICE, syslogTag)
+		if err == nil {
+			l.w = w
+		}
+	}
+	return l.w
+}
+
+// Close releases the syslog connection if one was opened.
 func (l *moduleLogger) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.w != nil {
 		_ = l.w.Close() // Nothing useful can be done if closing fails.
+		l.w = nil
 	}
 }
 
 // Warningf logs a message at warning priority.
 func (l *moduleLogger) Warningf(format string, args ...any) {
-	if l.w != nil {
-		_ = l.w.Warning(fmt.Sprintf(format, args...)) // Logging is best effort.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if w := l.writer(); w != nil {
+		_ = w.Warning(fmt.Sprintf(format, args...)) // Logging is best effort.
 	}
 }
 
 // Debugf logs a message at debug priority when debugging is enabled.
 func (l *moduleLogger) Debugf(format string, args ...any) {
-	if l.debug && l.w != nil {
-		_ = l.w.Debug(fmt.Sprintf(format, args...)) // Logging is best effort.
+	if !l.debug {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if w := l.writer(); w != nil {
+		_ = w.Debug(fmt.Sprintf(format, args...)) // Logging is best effort.
 	}
 }
 
 // recoverPanic converts a panic in an exported PAM function into
 // PAM_SERVICE_ERR so that it never aborts the host process, and logs it to
 // syslog. It must be deferred directly, before anything that may panic.
+//
+// PAM_SERVICE_ERR only denies the login when the module is configured as
+// "required" or "requisite" in the account stack. Under "optional" or
+// "sufficient" PAM ignores the failure and the login proceeds, so a panic
+// would fail open; installations must use "required".
 func recoverPanic(fn string, ret *C.int) {
 	if r := recover(); r != nil {
 		log := newLogger(false)
