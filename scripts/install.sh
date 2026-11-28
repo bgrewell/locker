@@ -16,7 +16,9 @@
 #   sudo ./scripts/install.sh --from-dir build/dist
 #
 # Every release download is verified against the release's checksums.txt
-# before anything is installed. PAM is edited last, only after the module is
+# before anything is installed. checksums.txt comes from the same place as the
+# archive, so this proves integrity (the download is complete and unmodified in
+# transit), not authenticity; signed releases are planned. PAM is edited last, only after the module is
 # installed and verified and lockerd is running, and the edit is rolled back
 # if it cannot be verified.
 #
@@ -38,6 +40,7 @@ readonly STATE_DIR="/var/lib/locker"
 readonly UNIT_DIR="/etc/systemd/system"
 readonly PAM_CONF_DIR="/etc/pam.d"
 readonly PAM_SERVICE="sshd"
+readonly DEFAULT_SOCKET="/run/locker/lockerd.sock"
 
 # The PAM lines this installer manages. The account line enforces the lock
 # and must be "required" so the module fails closed; the session line only
@@ -82,6 +85,14 @@ Source (default: download the latest GitHub release):
                        must contain the archive and checksums.txt (any URL
                        curl supports, including file://). Requires --version.
                        Also read from LOCKER_RELEASE_BASE_URL.
+
+Release downloads are checked against the release's checksums.txt (SHA-256).
+checksums.txt comes from the same origin as the archive, so the check proves
+integrity, not authenticity. Signed releases are planned.
+
+The PAM module must load on this system: release builds need glibc 2.28 or
+newer. The installer checks this (ldd, and a dlopen test when python3 is
+available) before it edits PAM.
 
 Target:
   --root DIR           Install under DIR instead of / (DESTDIR-style, for
@@ -207,7 +218,16 @@ put_file() {
     cp "$src" "$tmp"
     chmod "$mode" "$tmp"
     set_owner_root "$tmp"
+    flush "$tmp"
     mv -f "$tmp" "$dst"
+}
+
+# flush asks the kernel to write path to disk before it is renamed into place,
+# so a crash cannot leave an empty file behind. It is best effort: older
+# coreutils ignore the argument and sync everything, and a failure here does
+# not make the data any less correct, so it is not fatal.
+flush() {
+    sync -- "$1" 2>/dev/null || sync || true
 }
 
 cleanup() {
@@ -264,6 +284,10 @@ fetch_release() {
     archive="locker_${VERSION#v}_linux_${arch}.tar.gz"
     base="${BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
     base="${base%/}"
+    if [ -n "$BASE_URL" ]; then
+        warn "downloading from a non-default location: ${base}"
+        warn "checksums.txt comes from the same location, so it cannot prove where the files came from"
+    fi
 
     mkdir -p "$dl" "$out"
     info "Downloading locker ${VERSION} (${archive})" >&2
@@ -319,6 +343,37 @@ verify_module() {
     for sym in pam_sm_acct_mgmt pam_sm_open_session; do
         printf '%s\n' "$syms" | grep -qx "$sym" || die "${path} does not export ${sym}"
     done
+}
+
+# check_module_loads verifies that the dynamic loader can load the module on
+# this system: every shared library it needs, at the symbol versions it needs
+# (for example GLIBC_2.34), must be present. A module that cannot be loaded
+# makes "account required pam_locker.so" reject every login, root included.
+check_module_loads() {
+    local path="$1" out
+    if command -v ldd >/dev/null 2>&1; then
+        if ! out="$(ldd "$path" 2>&1)"; then
+            die "ldd cannot inspect ${path}: ${out}"
+        fi
+        if printf '%s\n' "$out" | grep -q 'not found'; then
+            printf '%s\n' "$out" | grep 'not found' >&2
+            die "${path} cannot be loaded on this system (a library or symbol version it needs is missing, for example a newer glibc); nothing in PAM was changed. Build from source with 'make dist' and install with --from-dir"
+        fi
+    else
+        warn "ldd is not installed; cannot check that ${path} loads on this system"
+    fi
+
+    # A real dlopen catches anything ldd misses. python3 is the most commonly
+    # present tool that can dlopen a library. pamtester is not used: it needs
+    # a PAM service that already lists the module, which is what this check
+    # must happen before.
+    if command -v python3 >/dev/null 2>&1; then
+        if ! out="$(python3 -I -S -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$path" 2>&1)"; then
+            die "${path} failed to load with dlopen: ${out}"
+        fi
+    else
+        info "python3 is not installed; skipping the dlopen test of ${path}"
+    fi
 }
 
 # detect_pam_dir prints the PAM module directory: the one holding pam_unix.so,
@@ -382,19 +437,94 @@ install_module() {
     info "Installing PAM module to ${pam_dir#"$ROOT"}/${MODULE}"
     put_file 0644 "${src}/${MODULE}" "${pam_dir}/${MODULE}"
     verify_module "${pam_dir}/${MODULE}"
+    check_module_loads "${pam_dir}/${MODULE}"
     info "PAM module verified"
 }
 
 install_config() {
     local src="$1" cfg="${ROOT}${CONFIG_DIR}/config.yaml"
     make_dir 0755 "${ROOT}${CONFIG_DIR}"
-    if [ -e "$cfg" ]; then
+    if is_legacy_config "$cfg" "${src}/config/config.yaml"; then
+        migrate_legacy_config "$src" "$cfg"
+    elif [ -e "$cfg" ] || [ -L "$cfg" ]; then
         put_file 0644 "${src}/config/config.yaml" "${cfg}.new"
         info "Kept existing ${CONFIG_DIR}/config.yaml; the new default is in ${CONFIG_DIR}/config.yaml.new"
+        check_config_trust "$cfg"
     else
         put_file 0644 "${src}/config/config.yaml" "$cfg"
         info "Installed ${CONFIG_DIR}/config.yaml"
     fi
+}
+
+# is_legacy_config reports whether cfg is a v0.1.x config file: one with the
+# top-level grpc_address key that the new default config (new) no longer has.
+# Releases whose default config still uses grpc_address accept it, so their
+# configs are not treated as legacy.
+is_legacy_config() {
+    local cfg="$1" new="$2"
+    if [ ! -f "$cfg" ] || [ -L "$cfg" ]; then
+        return 1
+    fi
+    grep -q '^grpc_address:' "$cfg" || return 1
+    ! grep -q '^grpc_address:' "$new"
+}
+
+# migrate_legacy_config moves a v0.1.x config aside and installs the new
+# default in its place. v0.1.x never read its config file, so none of the old
+# values (such as fail_open: true) were ever in effect; carrying them over
+# would change behaviour, and leaving the file would make lockerd and the PAM
+# module reject it and fall back to defaults with a warning on every load.
+migrate_legacy_config() {
+    local src="$1" cfg="$2" backup n=1
+    backup="${cfg}.v0-backup.$(date +%Y%m%d%H%M%S)"
+    while [ -e "$backup" ]; do
+        backup="${cfg}.v0-backup.$(date +%Y%m%d%H%M%S).${n}"
+        n=$((n + 1))
+    done
+    mv "$cfg" "$backup"
+    put_file 0644 "${src}/config/config.yaml" "$cfg"
+    cat <<EOF
+
+[locker] NOTICE: Migrated the v0.1.x config ${CONFIG_DIR}/config.yaml (it uses
+[locker] NOTICE: grpc_address, which this version no longer accepts).
+[locker] NOTICE:   Old file moved to: ${backup#"$ROOT"}
+[locker] NOTICE:   Installed the new default config in its place.
+[locker] NOTICE: v0.1.x never read its config file, so the old values were never
+[locker] NOTICE: enforced. If you want custom bypass_users or bypass_groups from
+[locker] NOTICE: the old file, add them to ${CONFIG_DIR}/config.yaml by hand.
+
+EOF
+}
+
+# check_config_trust warns when lockerd and the PAM module will ignore an
+# existing config file because it fails their trust checks. It does not fix
+# the file: a file that someone other than root could write may already have
+# been changed (for example to add bypass users), and fixing its owner or mode
+# would make that content trusted without anyone reviewing it.
+check_config_trust() {
+    local cfg="$1" owner mode problem=""
+    if [ -L "$cfg" ]; then
+        problem="it is a symlink"
+    elif [ ! -f "$cfg" ]; then
+        problem="it is not a regular file"
+    else
+        owner="$(stat -c '%u' "$cfg")"
+        mode="$(stat -c '%a' "$cfg")"
+        if [ "$owner" -ne 0 ] && [ "$owner" -ne "$(id -u)" ]; then
+            problem="it is owned by uid ${owner}, not root"
+        elif [ $((8#${mode} & 8#022)) -ne 0 ]; then
+            problem="it is writable by group or others (mode ${mode})"
+        fi
+    fi
+    [ -n "$problem" ] || return 0
+    cat >&2 <<EOF
+
+[locker] WARNING: ${CONFIG_DIR}/config.yaml WILL BE IGNORED: ${problem}.
+[locker] WARNING: lockerd and the PAM module will use the secure defaults instead.
+[locker] WARNING: Review its contents, then fix it with:
+[locker] WARNING:   chown root:root ${CONFIG_DIR}/config.yaml && chmod 0644 ${CONFIG_DIR}/config.yaml
+
+EOF
 }
 
 install_state_dir() {
@@ -428,23 +558,64 @@ install_service() {
     systemctl daemon-reload || die "systemctl daemon-reload failed"
     systemctl enable "$SERVICE" || die "could not enable ${SERVICE}"
     systemctl restart "$SERVICE" || die "could not start ${SERVICE}; see: journalctl -u ${SERVICE}"
-    for i in 1 2 3 4 5; do
+    for i in 1 2 3 4 5 6; do
         if systemctl is-active --quiet "$SERVICE"; then
-            info "${SERVICE} is active"
+            break
+        fi
+        [ "$i" -lt 6 ] || die "${SERVICE} is not active; see: journalctl -u ${SERVICE}"
+        sleep 1
+    done
+    # A daemon that exits right after starting still looks active for a
+    # moment, so check again after it has had time to fail.
+    sleep 2
+    systemctl is-active --quiet "$SERVICE" ||
+        die "${SERVICE} stopped right after starting; see: journalctl -u ${SERVICE}"
+    check_socket
+    info "${SERVICE} is active"
+}
+
+# socket_path prints the unix socket lockerd listens on, or nothing if this
+# version of lockerd does not use one: the config's socket_path if set,
+# otherwise the default path when the unit sets up /run/locker.
+socket_path() {
+    local cfg="${ROOT}${CONFIG_DIR}/config.yaml" unit="${ROOT}${UNIT_DIR}/${SERVICE}" p=""
+    if [ -f "$cfg" ]; then
+        p="$(awk '/^socket_path:/ { v = $0; sub(/^socket_path:[[:space:]]*/, "", v); sub(/[[:space:]]*#.*$/, "", v); gsub(/["\047]/, "", v); print v; exit }' "$cfg")"
+    fi
+    if [ -z "$p" ] && grep -qE '^RuntimeDirectory=(.*[[:space:]])?locker([[:space:]]|$)|/run/locker' "$unit"; then
+        p="$DEFAULT_SOCKET"
+    fi
+    printf '%s' "$p"
+}
+
+# check_socket waits for lockerd's socket when lockerd uses one.
+check_socket() {
+    local sock i
+    sock="$(socket_path)"
+    if [ -z "$sock" ]; then
+        info "this lockerd does not use a unix socket; skipping the socket check"
+        return 0
+    fi
+    for i in 1 2 3 4 5; do
+        if [ -S "${ROOT}${sock}" ]; then
+            info "lockerd is listening on ${sock}"
             return 0
         fi
         [ "$i" -eq 5 ] || sleep 1
     done
-    die "${SERVICE} is not active; see: journalctl -u ${SERVICE}"
+    die "lockerd is running but ${sock} does not exist; see: journalctl -u ${SERVICE}"
 }
 
 # pam_rewrite writes to stdout a copy of the PAM file on stdin with the
-# managed pam_locker lines in place. Existing managed lines (including any
-# module arguments) are kept; other pam_locker lines from older installers are
-# dropped. The account line goes first in the account stack so that no
-# earlier "sufficient" rule can skip it; the session line goes right after the
-# standard session setup (@include common-session) or, failing that, after
-# the last session rule.
+# managed pam_locker lines in place. Other pam_locker lines from older
+# installers are dropped.
+#
+# The account line is always (re)inserted as the first rule of the account
+# stack, even if it already exists further down, so that no earlier
+# "sufficient" or jumping rule can skip it; module arguments on an existing
+# account line are kept. An existing session line stays where it is; a new
+# one goes right after the standard session setup (@include common-session)
+# or, failing that, after the last session rule.
 pam_rewrite() {
     awk -v acct="$ACCOUNT_LINE" -v sess="$SESSION_LINE" '
         function is_locker(l) { return l !~ /^[[:space:]]*#/ && l ~ /(^|[[:space:]\/])pam_locker\.so([[:space:]]|$)/ }
@@ -454,7 +625,7 @@ pam_rewrite() {
         END {
             for (i = 1; i <= NR; i++) {
                 l = lines[i]
-                if (is_acct(l)) { have_acct = 1; continue }
+                if (is_acct(l)) { if (acct_text == "") acct_text = l; continue }
                 if (is_sess(l)) { have_sess = 1; continue }
                 if (is_locker(l)) continue
                 if (!acct_at && (l ~ /^[[:space:]]*-?account[[:space:]]/ || l ~ /^@include[[:space:]]+common-account/)) acct_at = i
@@ -462,12 +633,13 @@ pam_rewrite() {
                 if (l ~ /^[[:space:]]*-?session[[:space:]]/ || l ~ /^@include[[:space:]]+common-session/) sess_last = i
             }
             sess_at = sess_inc ? sess_inc : sess_last
+            if (acct_text != "") { acct = acct_text; sub(/^[[:space:]]+/, "", acct) }
             for (i = 1; i <= NR; i++) {
                 l = lines[i]
-                if (is_acct(l)) { if (!acct_done) { print l; acct_done = 1 } continue }
+                if (is_acct(l)) continue
                 if (is_sess(l)) { if (!sess_done) { print l; sess_done = 1 } continue }
                 if (is_locker(l)) continue
-                if (i == acct_at && !have_acct) { print acct; acct_done = 1 }
+                if (i == acct_at) { print acct; acct_done = 1 }
                 print l
                 if (i == sess_at && !have_sess) { print sess; sess_done = 1 }
             }
@@ -496,10 +668,21 @@ count_lines() {
     grep -cE "$1" "$2" || true
 }
 
+# check_pam_file fails unless the sshd PAM file is a regular file. A symlink
+# is refused rather than followed: its target may be shared with other
+# services, and replacing the link with a file would silently detach it.
+check_pam_file() {
+    local f="${ROOT}${PAM_CONF_DIR}/${PAM_SERVICE}"
+    if [ -L "$f" ]; then
+        die "${PAM_CONF_DIR}/${PAM_SERVICE} is a symlink (to $(readlink "$f")); refusing to edit it. Replace it with a regular file, or install with --skip-pam and add the pam_locker lines by hand"
+    fi
+    [ -f "$f" ] || die "${PAM_CONF_DIR}/${PAM_SERVICE} not found; is openssh-server installed? (use --skip-pam to install without editing PAM)"
+}
+
 configure_pam() {
     local new n_acct n_sess
     PAM_FILE="${ROOT}${PAM_CONF_DIR}/${PAM_SERVICE}"
-    [ -f "$PAM_FILE" ] || die "${PAM_CONF_DIR}/${PAM_SERVICE} not found; is openssh-server installed?"
+    check_pam_file
 
     PAM_BACKUP="$(backup_path "$PAM_FILE")"
     cp -p "$PAM_FILE" "$PAM_BACKUP"
@@ -526,6 +709,7 @@ configure_pam() {
         info "${PAM_CONF_DIR}/${PAM_SERVICE} already configured; no changes made"
         return 0
     fi
+    flush "$new"
     mv -f "$new" "$PAM_FILE"
 
     n_acct="$(count_lines '^[[:space:]]*account[[:space:]]+required[[:space:]]+pam_locker\.so([[:space:]]|$)' "$PAM_FILE")"
@@ -581,7 +765,7 @@ main() {
     if [ -z "$ROOT" ] && ! is_root; then
         die "must be run as root (for example: curl -fsSL ... | sudo bash), or with --root DIR"
     fi
-    require_cmd awk cp chmod cmp grep mkdir mv od rm tr uname
+    require_cmd awk cp chmod cmp grep mkdir mv od rm stat tr uname
 
     umask 022
     trap cleanup EXIT
@@ -598,6 +782,10 @@ main() {
     # Check everything before changing anything on the system.
     check_artifacts "$src"
     verify_module "${src}/${MODULE}"
+    check_module_loads "${src}/${MODULE}"
+    if [ "$CONFIGURE_PAM" -eq 1 ]; then
+        check_pam_file
+    fi
     pam_dir="$(detect_pam_dir)" ||
         die "could not find the PAM module directory (no pam_unix.so found); pass --pam-dir"
     [ -d "$pam_dir" ] || die "PAM module directory ${pam_dir} does not exist"

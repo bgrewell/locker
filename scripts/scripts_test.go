@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,7 +68,7 @@ const (
 )
 
 var (
-	accountRe = regexp.MustCompile(`(?m)^account\s+required\s+pam_locker\.so\s*$`)
+	accountRe = regexp.MustCompile(`(?m)^account\s+required\s+pam_locker\.so(\s.*)?$`)
 	sessionRe = regexp.MustCompile(`(?m)^session\s+optional\s+pam_locker\.so\s*$`)
 	anyLocker = regexp.MustCompile(`(?m)^[^#\n]*pam_locker\.so`)
 )
@@ -77,7 +78,20 @@ var (
 var stubs = map[string]string{
 	"systemctl": `log "$@"
 case "$*" in "$STUB_FAIL") exit 1 ;; esac
+if [ -n "$STUB_ACTIVE_ONCE" ] && [ "$1" = is-active ]; then
+	[ "$(grep -c '^systemctl is-active' "$STUB_LOG")" -le 1 ]
+	exit
+fi
 exit 0`,
+	"ldd": `log "$@"
+echo "	linux-vdso.so.1 (0x00007ffc)"
+echo "	libpam.so.0 => /lib/x86_64-linux-gnu/libpam.so.0 (0x00007f00)"
+[ -n "$STUB_LDD_MISSING" ] && echo "$1: /lib/x86_64-linux-gnu/libc.so.6: version \` + "`" + `GLIBC_2.34' not found (required by $1)" >&2
+echo "	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)"`,
+	"python3": `log "$@"
+[ -z "$STUB_DLOPEN_FAIL" ] && exit 0
+echo "OSError: $5: cannot open shared object file" >&2
+exit 1`,
 	"groupadd": `log "$@"; exit 0`,
 	"groupdel": `log "$@"; exit 0`,
 	"getent":   `log "$@"; [ -n "$STUB_GROUP_EXISTS" ]`,
@@ -361,6 +375,12 @@ func TestInstallPAMPlacement(t *testing.T) {
 				"account    required     pam_nologin.so\naccount    required    pam_locker.so\nsession    required    pam_locker.so", 1),
 			"account    required     pam_nologin.so", "@include common-session",
 		},
+		{
+			"existing account line behind a sufficient rule",
+			strings.Replace(debianSSHD, "account    required     pam_nologin.so",
+				"account    sufficient   pam_succeed_if.so uid < 1000 quiet\naccount    required     pam_nologin.so\naccount required pam_locker.so debug", 1),
+			"account    sufficient   pam_succeed_if.so uid < 1000 quiet", "@include common-session",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -370,12 +390,17 @@ func TestInstallPAMPlacement(t *testing.T) {
 			got := e.read("etc/pam.d/sshd")
 			assertPAMLinesOnce(t, got)
 			lines := strings.Split(got, "\n")
-			a := lineIndex(got, accountLine)
-			if tt.name == "legacy installer lines" {
-				// The legacy account line is kept in place.
-				a = lineIndex(got, "account    required    pam_locker.so")
+			a := -1
+			for i, l := range lines {
+				if accountRe.MatchString(l) {
+					a = i
+					break
+				}
+				if strings.HasPrefix(l, "account") || strings.HasPrefix(l, "@include common-account") {
+					t.Fatalf("account rule %q comes before pam_locker:\n%s", l, got)
+				}
 			}
-			if tt.name != "legacy installer lines" && (a < 0 || lines[a+1] != tt.accountAfter) {
+			if a < 0 || lines[a+1] != tt.accountAfter {
 				t.Errorf("account line not placed before %q:\n%s", tt.accountAfter, got)
 			}
 			s := lineIndex(got, sessionLine)
@@ -461,6 +486,21 @@ func TestInstallFailuresLeavePAMUntouched(t *testing.T) {
 			},
 		},
 		{name: "no account stack", sshd: "auth required pam_unix.so\nsession required pam_unix.so\n", want: "could not find an account stack"},
+		{name: "module needs a newer glibc", sshd: debianSSHD, env: []string{"STUB_LDD_MISSING=1"}, want: "cannot be loaded on this system", nothingPlaced: true},
+		{name: "module fails dlopen", sshd: debianSSHD, env: []string{"STUB_DLOPEN_FAIL=1"}, want: "failed to load with dlopen", nothingPlaced: true},
+		{name: "service dies after starting", sshd: debianSSHD, env: []string{"STUB_ACTIVE_ONCE=1"}, want: "stopped right after starting"},
+		{
+			name: "socket never appears", sshd: debianSSHD, want: "/run/locker/lockerd.sock does not exist",
+			setup: func(e *env) {
+				e.write(e.artifacts, "service/lockerd.service", "[Service]\nRuntimeDirectory=locker\nExecStart=/opt/locker/bin/lockerd\n", 0o644)
+			},
+		},
+		{
+			name: "socket from config never appears", sshd: debianSSHD, want: "/run/custom/l.sock does not exist",
+			setup: func(e *env) {
+				e.write(e.artifacts, "config/config.yaml", "log_level: info\nsocket_path: \"/run/custom/l.sock\" # comment\n", 0o644)
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -763,4 +803,304 @@ func TestReinstallAfterUninstall(t *testing.T) {
 func (e *env) ok(out string, code int) {
 	e.t.Helper()
 	mustSucceed(e.t, out, code)
+}
+
+func TestInstallWarnsAboutUntrustedConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		mode os.FileMode
+		want string
+	}{
+		{"world writable", 0o666, "writable by group or others (mode 666)"},
+		{"group writable", 0o664, "writable by group or others (mode 664)"},
+		{"trusted", 0o644, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, debianSSHD)
+			e.write(e.root, "etc/locker/config.yaml", "log_level: debug\n", tt.mode)
+			out, code := e.installFromDir()
+			mustSucceed(t, out, code)
+			if tt.want == "" {
+				if strings.Contains(out, "WILL BE IGNORED") {
+					t.Errorf("unexpected warning:\n%s", out)
+				}
+			} else if !strings.Contains(out, "WILL BE IGNORED") || !strings.Contains(out, tt.want) {
+				t.Errorf("missing warning %q:\n%s", tt.want, out)
+			}
+			// The file is reported, never changed.
+			assertMode(t, filepath.Join(e.root, "etc/locker/config.yaml"), tt.mode)
+			if got := e.read("etc/locker/config.yaml"); got != "log_level: debug\n" {
+				t.Errorf("config changed: %q", got)
+			}
+		})
+	}
+}
+
+func TestInstallWarnsAboutCustomBaseURL(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skipf("curl not available: %v", err)
+	}
+	e := newEnv(t, debianSSHD)
+	dir := makeRelease(t, e, nil)
+	e.extraEnv = []string{"LOCKER_RELEASE_BASE_URL=file://" + dir}
+	out, code := e.install("--version", releaseVer)
+	mustSucceed(t, out, code)
+	if !strings.Contains(out, "non-default location") {
+		t.Errorf("missing the base URL warning:\n%s", out)
+	}
+}
+
+func TestInstallChecksSocket(t *testing.T) {
+	e := newEnv(t, debianSSHD)
+	e.write(e.artifacts, "service/lockerd.service", "[Service]\nRuntimeDirectory=locker\nExecStart=/opt/locker/bin/lockerd\n", 0o644)
+	e.listen("run/locker/lockerd.sock")
+	out, code := e.installFromDir()
+	mustSucceed(t, out, code)
+	if !strings.Contains(out, "listening on /run/locker/lockerd.sock") {
+		t.Errorf("socket not checked:\n%s", out)
+	}
+}
+
+// listen creates a listening unix socket at rel under the install root.
+func (e *env) listen(rel string) {
+	e.t.Helper()
+	path := filepath.Join(e.root, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	// Socket paths are limited to about 108 bytes, so bind in a short
+	// directory and link to it; the script's -S test follows the link.
+	short, err := os.MkdirTemp("", "lk")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = os.RemoveAll(short) })
+	l, err := net.Listen("unix", filepath.Join(short, "s"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = l.Close() })
+	if err := os.Symlink(filepath.Join(short, "s"), path); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestInstallChecksPAMFileFirst(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(e *env)
+		args    []string
+		want    string
+		success bool
+	}{
+		{
+			name: "symlink",
+			setup: func(e *env) {
+				e.write(e.root, "etc/pam.d/shared", debianSSHD, 0o644)
+				e.remove("etc/pam.d/sshd")
+				if err := os.Symlink("shared", filepath.Join(e.root, "etc/pam.d/sshd")); err != nil {
+					e.t.Fatal(err)
+				}
+			},
+			want: "is a symlink",
+		},
+		{name: "missing", setup: func(e *env) { e.remove("etc/pam.d/sshd") }, want: "not found"},
+		{name: "missing with --skip-pam", setup: func(e *env) { e.remove("etc/pam.d/sshd") }, args: []string{"--skip-pam"}, success: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, debianSSHD)
+			tt.setup(e)
+			out, code := e.installFromDir(tt.args...)
+			if tt.success {
+				mustSucceed(t, out, code)
+				return
+			}
+			mustFail(t, out, code, tt.want)
+			if e.exists("opt/locker") || strings.Contains(e.log(), "systemctl") {
+				t.Errorf("installation started before the PAM file was checked")
+			}
+			if tt.name == "symlink" {
+				fi, err := os.Lstat(filepath.Join(e.root, "etc/pam.d/sshd"))
+				if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("sshd is no longer a symlink")
+				}
+				if got := e.read("etc/pam.d/shared"); got != debianSSHD {
+					t.Errorf("symlink target changed:\n%s", got)
+				}
+			}
+		})
+	}
+}
+
+func (e *env) remove(rel string) {
+	e.t.Helper()
+	if err := os.Remove(filepath.Join(e.root, rel)); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestUninstallPAMEdgeCases(t *testing.T) {
+	e := newEnv(t, debianSSHD)
+	e.ok(e.installFromDir())
+
+	// A look-alike module name is not a pam_locker line.
+	const lookalike = "session optional pam_locker.so.bak\nauth required pam_unix.so\n"
+	e.write(e.root, "etc/pam.d/other", lookalike, 0o644)
+	// A symlinked service file is edited through the link.
+	e.write(e.root, "etc/pam-shared/login", "auth required pam_unix.so\n"+accountLine+"\n", 0o644)
+	if err := os.Symlink("/etc/pam-shared/login", filepath.Join(e.root, "etc/pam.d/login")); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := e.uninstall()
+	mustSucceed(t, out, code)
+	if got := e.read("etc/pam.d/other"); got != lookalike {
+		t.Errorf("look-alike line removed: %q", got)
+	}
+	if m, _ := filepath.Glob(filepath.Join(e.root, "etc/pam.d/other.locker-backup.*")); len(m) != 0 {
+		t.Errorf("look-alike file was backed up as if it had changed: %v", m)
+	}
+	fi, err := os.Lstat(filepath.Join(e.root, "etc/pam.d/login"))
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("etc/pam.d/login is no longer a symlink")
+	}
+	if got := e.read("etc/pam-shared/login"); got != "auth required pam_unix.so\n" {
+		t.Errorf("symlink target not cleaned: %q", got)
+	}
+	if e.exists(multiarch + "/pam_locker.so") {
+		t.Error("module not removed")
+	}
+}
+
+func TestUninstallKeepsModuleWithVendorReferences(t *testing.T) {
+	e := newEnv(t, debianSSHD)
+	e.ok(e.installFromDir())
+	e.write(e.root, "usr/lib/pam.d/vendor", accountLine+"\n", 0o644)
+
+	out, code := e.uninstall()
+	mustSucceed(t, out, code)
+	if !strings.Contains(out, "/usr/lib/pam.d/vendor") || !strings.Contains(out, "keeping pam_locker.so") {
+		t.Errorf("missing the vendor reference warning:\n%s", out)
+	}
+	if !e.exists(multiarch + "/pam_locker.so") {
+		t.Error("module removed although a vendor PAM file still loads it")
+	}
+	if got := e.read("usr/lib/pam.d/vendor"); got != accountLine+"\n" {
+		t.Errorf("vendor file edited: %q", got)
+	}
+	if got := e.read("etc/pam.d/sshd"); got != debianSSHD {
+		t.Errorf("sshd not cleaned:\n%s", got)
+	}
+}
+
+const legacyConfig = `---
+lock_file_location: "/var/lib/locker.lock"
+log_level: "info"
+fail_open: true
+grpc_address: "localhost:5128"
+bypass_users: ['root', 'alice']
+bypass_groups: ['admin']
+`
+
+func TestInstallMigratesLegacyConfig(t *testing.T) {
+	const socketDefault = "socket_path: \"/run/locker/lockerd.sock\"\n"
+	tests := []struct {
+		name       string
+		existing   string
+		newDefault string
+		migrated   bool
+	}{
+		{"v0.1.x config", legacyConfig, socketDefault, true},
+		{"current config", socketDefault + "bypass_users: [root, bob]\n", socketDefault, false},
+		// Before the socket change the default still has grpc_address, so an
+		// existing grpc_address config is not legacy.
+		{"default still uses grpc_address", legacyConfig, "grpc_address: \"localhost:5128\"\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, debianSSHD)
+			e.write(e.artifacts, "config/config.yaml", tt.newDefault, 0o644)
+			e.write(e.root, "etc/locker/config.yaml", tt.existing, 0o644)
+			e.listen("run/locker/lockerd.sock")
+			out, code := e.installFromDir()
+			mustSucceed(t, out, code)
+
+			backups, err := filepath.Glob(filepath.Join(e.root, "etc/locker/config.yaml.v0-backup.*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tt.migrated {
+				if got := e.read("etc/locker/config.yaml"); got != tt.existing {
+					t.Errorf("config changed: %q", got)
+				}
+				if len(backups) != 0 || strings.Contains(out, "Migrated") {
+					t.Errorf("config migrated unexpectedly:\n%s", out)
+				}
+				if !e.exists("etc/locker/config.yaml.new") {
+					t.Error("config.yaml.new not written")
+				}
+				return
+			}
+			if got := e.read("etc/locker/config.yaml"); got != tt.newDefault {
+				t.Errorf("new default not installed: %q", got)
+			}
+			assertMode(t, filepath.Join(e.root, "etc/locker/config.yaml"), 0o644)
+			if len(backups) != 1 {
+				t.Fatalf("backups = %v", backups)
+			}
+			b, err := os.ReadFile(backups[0])
+			if err != nil || string(b) != tt.existing {
+				t.Errorf("backup does not hold the old config: %q, %v", b, err)
+			}
+			for _, want := range []string{"Migrated the v0.1.x config", "never", "bypass_users", filepath.Base(backups[0])} {
+				if !strings.Contains(out, want) {
+					t.Errorf("notice missing %q:\n%s", want, out)
+				}
+			}
+			if e.exists("etc/locker/config.yaml.new") {
+				t.Error("config.yaml.new written although the config was replaced")
+			}
+
+			// A second run keeps the migrated config.
+			out, code = e.installFromDir()
+			mustSucceed(t, out, code)
+			if strings.Contains(out, "Migrated") {
+				t.Errorf("migrated twice:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestCheckGlibc(t *testing.T) {
+	tests := []struct {
+		name     string
+		versions string // GLIBC versions the stubbed objdump reports
+		max      string
+		wantFail bool
+	}{
+		{"old enough", "2.2.5 2.3.2 2.17", "2.28", false},
+		{"at the floor", "2.2.5 2.28", "2.28", false},
+		{"too new", "2.2.5 2.34", "2.28", true},
+		{"version sort, not string sort", "2.3.2 2.9", "2.10", false},
+		{"no glibc symbols", "", "2.28", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, debianSSHD)
+			var body strings.Builder
+			for _, v := range strings.Fields(tt.versions) {
+				fmt.Fprintf(&body, "echo '0000000000000000      DF *UND*	0000000000000000 (GLIBC_%s) sym'\n", v)
+			}
+			e.write(e.stubDir, "objdump", "#!/bin/sh\n"+body.String(), 0o755)
+			lib := filepath.Join(e.artifacts, "pam_locker.so")
+			out, code := e.run("check-glibc.sh", lib, tt.max)
+			if tt.wantFail {
+				mustFail(t, out, code, "newer than the supported floor")
+			} else {
+				mustSucceed(t, out, code)
+			}
+		})
+	}
 }

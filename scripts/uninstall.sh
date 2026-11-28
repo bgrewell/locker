@@ -100,21 +100,62 @@ backup_path() {
     echo "${base}.${n}"
 }
 
-# strip_pam removes every active pam_locker line from one PAM file. The file
-# is backed up first and restored if the result cannot be verified.
+# LOCKER_AWK matches an active (non-comment) PAM line that loads pam_locker.so,
+# by bare name or by path. has_locker and strip_pam use the same expression so
+# that detection and removal always agree.
+# shellcheck disable=SC2016 # An awk program; $0 is awk's, not the shell's.
+readonly LOCKER_AWK='$0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[[:space:]\/])pam_locker\.so([[:space:]]|$)/'
+
+# has_locker reports whether file has an active pam_locker line.
+has_locker() {
+    awk "${LOCKER_AWK} { found = 1; exit } END { exit !found }" "$1"
+}
+
+# flush writes path to disk before it is renamed into place. It is best
+# effort (older coreutils ignore the argument and sync everything), so a
+# failure is not fatal.
+flush() {
+    sync -- "$1" 2>/dev/null || sync || true
+}
+
+# resolve_link follows symlinks inside the install root and prints the final
+# path. Absolute link targets are taken relative to the root.
+resolve_link() {
+    local path="$1" target n=0
+    while [ -L "$path" ]; do
+        n=$((n + 1))
+        [ "$n" -le 20 ] || die "too many levels of symlinks at ${1#"$ROOT"}"
+        target="$(readlink "$path")"
+        case "$target" in
+            /*) path="${ROOT}${target}" ;;
+            *) path="$(dirname "$path")/${target}" ;;
+        esac
+    done
+    printf '%s' "$path"
+}
+
+# strip_pam removes every active pam_locker line from one PAM file, following
+# a symlink to the file it points to rather than replacing the link. The file
+# is backed up first and is left unchanged if the result cannot be verified.
 strip_pam() {
-    local file="$1" backup new
-    grep -qE '^[^#]*pam_locker\.so' "$file" || return 0
+    local name="$1" file backup new
+    file="$(resolve_link "$name")"
+    [ -f "$file" ] || return 0
+    has_locker "$file" || return 0
+    if [ "$file" != "$name" ]; then
+        info "${name#"$ROOT"} is a symlink to ${file#"$ROOT"}; editing the target"
+    fi
 
     backup="$(backup_path "$file")"
     new="${file}.locker-new.$$"
     cp -p "$file" "$backup"
     cp -p "$file" "$new"
-    awk '!($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[[:space:]\/])pam_locker\.so([[:space:]]|$)/)' "$file" >"$new"
-    if grep -qE '^[^#]*pam_locker\.so' "$new"; then
+    awk "!(${LOCKER_AWK})" "$file" >"$new"
+    if has_locker "$new"; then
         rm -f "$new"
         die "could not remove the pam_locker lines from ${file#"$ROOT"}; it is unchanged"
     fi
+    flush "$new"
     if ! mv -f "$new" "$file"; then
         cp -p "$backup" "$file" || true
         rm -f "$new"
@@ -127,11 +168,25 @@ remove_pam_lines() {
     local f
     [ -d "${ROOT}${PAM_CONF_DIR}" ] || return 0
     for f in "${ROOT}${PAM_CONF_DIR}"/*; do
-        if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+        if [ ! -f "$f" ] && [ ! -L "$f" ]; then continue; fi
         case "$f" in
             *.locker-backup.* | *.locker-new.* | *.bak | *~) continue ;;
         esac
         strip_pam "$f"
+    done
+}
+
+# find_other_references prints the files outside /etc/pam.d that still load
+# pam_locker. uninstall.sh does not edit vendor PAM directories, so while any
+# remain the module is kept: removing it would make those services refuse
+# logins.
+find_other_references() {
+    local f
+    for f in "${ROOT}"/usr/lib/pam.d/* "${ROOT}"/lib/pam.d/* "${ROOT}"/usr/share/pam.d/* \
+        "${ROOT}"/usr/local/etc/pam.d/* "${ROOT}/etc/pam.conf"; do
+        if [ -f "$f" ] && has_locker "$f"; then
+            printf '%s\n' "${f#"$ROOT"}"
+        fi
     done
 }
 
@@ -161,7 +216,7 @@ is_our_wrapper() {
 }
 
 remove_files() {
-    local name link d
+    local name link d refs
     link="${ROOT}${LINK_DIR}/locker"
     if [ -L "$link" ] && [ "$(readlink "$link")" = "${BIN_DIR}/locker" ]; then
         rm -f "$link"
@@ -176,6 +231,13 @@ remove_files() {
     if [ -d "${ROOT}${OPT_DIR}" ]; then
         rm -rf "${ROOT:?}${OPT_DIR}"
         info "Removed ${OPT_DIR}"
+    fi
+    refs="$(find_other_references)"
+    if [ -n "$refs" ]; then
+        warn "these PAM files outside ${PAM_CONF_DIR} still load ${MODULE}:"
+        printf '%s\n' "$refs" | sed 's/^/  /' >&2
+        warn "keeping ${MODULE} so that those services keep working; remove the pam_locker lines from them, then delete ${MODULE} by hand"
+        return 0
     fi
     for d in "${ROOT}"/usr/lib/*/security "${ROOT}"/lib/*/security \
         "${ROOT}/usr/lib64/security" "${ROOT}/lib64/security" \
