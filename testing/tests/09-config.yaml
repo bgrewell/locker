@@ -1,0 +1,118 @@
+# 9. Configuration: /etc/locker/config.yaml is honoured only when it is
+# trusted (root-owned, not writable by group or others).
+- name: "config: reset to unlocked"
+  node: target
+  type: execute
+  options:
+    command: "t-reset"
+    timeout: 60
+    evaluate: { exit_code: 0, not_contains: WARNING }
+
+- name: "config: bob is added to bypass_users (root, 0644) and lockerd restarted"
+  node: target
+  type: execute
+  options:
+    command: >-
+      sed 's/^bypass_users:.*/bypass_users: ["root", "bob"]/' /etc/locker-e2e/config.yaml.orig > /tmp/t-config.yaml &&
+      install -o root -g root -m 0644 /tmp/t-config.yaml /etc/locker/config.yaml &&
+      systemctl restart lockerd && grep '^bypass_users' /etc/locker/config.yaml
+    timeout: 60
+    evaluate: { exit_code: 0, match: "bypass_users: [\"root\", \"bob\"]" }
+
+- name: "config: lockerd loaded the custom config"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "locker status >/dev/null; journalctl -u lockerd --no-pager -n 30 -o cat | grep '\"bypass_users\"' | tail -n 1"
+    evaluate: { contains: "\"bypass_users\": [\"root\", \"bob\"]" }
+
+- name: "config: alice locks"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh alice 'locker lock --no-auto-unlock -r config-test'"
+    timeout: 60
+    evaluate: { exit_code: 0 }
+
+- name: "config: bob (bypass_users) can log in while locked"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob whoami"
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "config: carol (not in the config) is still denied"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh carol true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "SYSTEM LOCK NOTICE" }
+
+- name: "config: a legacy grpc_address key is ignored, the rest still applies"
+  node: target
+  type: execute
+  options:
+    command: >-
+      printf 'grpc_address: "localhost:50051"\n' >> /etc/locker/config.yaml &&
+      systemctl restart lockerd && t-ssh bob whoami
+    timeout: 60
+    evaluate: { exit_code: 0, match: bob }
+
+- name: "config: lockerd warned about grpc_address"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "journalctl -u lockerd --no-pager -n 30 -o cat"
+    evaluate: { regex: "(?i)grpc_address.*(deprecated|ignored)" }
+
+- name: "config: the config is made group-writable"
+  node: target
+  type: execute
+  options:
+    command: "chmod 0664 /etc/locker/config.yaml && stat -c '%U %a' /etc/locker/config.yaml"
+    evaluate: { exit_code: 0, match: "root 664" }
+
+- name: "config: group-writable config is ignored by PAM: bob is denied again"
+  node: target
+  type: execute
+  options:
+    command: "t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "Locked by: alice" }
+
+- name: "config: lockerd warns about the group-writable config on restart"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "systemctl is-active --quiet lockerd && systemctl restart lockerd; sleep 1; journalctl -u lockerd --no-pager -n 30 -o cat"
+    timeout: 30
+    evaluate:
+      regex: "untrusted configuration file.*writable by group or others"
+
+- name: "config: lockerd fell back to the secure defaults"
+  node: target
+  type: execute
+  options:
+    command: "journalctl -u lockerd --no-pager -n 30 -o cat | grep '\"bypass_users\"' | tail -n 1"
+    evaluate: { contains: "\"bypass_users\": [\"root\"]," }
+
+- name: "config: a config owned by another user is ignored too"
+  node: target
+  type: execute
+  options:
+    command: "chmod 0644 /etc/locker/config.yaml && chown bob /etc/locker/config.yaml && t-ssh bob true 2>&1"
+    timeout: 60
+    evaluate: { exit_code: 255, contains: "Locked by: alice" }
+
+- name: "config: the installed config is restored"
+  node: target
+  type: execute
+  options:
+    command: "t-reset && cmp /etc/locker-e2e/config.yaml.orig /etc/locker/config.yaml && stat -c '%U:%G %a' /etc/locker/config.yaml"
+    timeout: 60
+    evaluate: { exit_code: 0, contains: "root:root 644", not_contains: WARNING }

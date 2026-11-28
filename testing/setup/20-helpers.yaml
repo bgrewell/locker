@@ -1,0 +1,360 @@
+# Helper scripts used by the tests, written into the container so the test
+# YAML stays readable. All of them live in /usr/local/bin and start with "t-".
+- name: store the test password
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /etc/locker-e2e/password
+      contents: "{{var.password}}\n"
+      create_dir: true
+      overwrite: true
+      mode: "0600"
+
+- name: write helper t-ssh
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-ssh
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-ssh USER COMMAND...
+        # Runs COMMAND as USER through a real password SSH login to 127.0.0.1,
+        # so sshd, PAM and pam_locker all take part. Remote stdout goes to
+        # stdout. ssh client messages go to stderr, including the pam_locker
+        # denial notice, which sshd sends as an SSH banner before it closes the
+        # connection. The exit status is the remote command's, or 255 when the
+        # login is refused.
+        user="$1"; shift
+        pw="$(cat /etc/locker-e2e/password)"
+        err="$(mktemp)"
+        # A UTF-8 locale keeps ssh from escaping the box-drawing characters.
+        LC_ALL=C.UTF-8 sshpass -p "$pw" ssh -n \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o PubkeyAuthentication=no -o PreferredAuthentications=password \
+            -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20 \
+            "${user}@127.0.0.1" "$@" 2>"$err"
+        rc=$?
+        grep -v '^Warning: Permanently added' "$err" >&2
+        rm -f "$err"
+        exit "$rc"
+
+- name: write helper t-interactive
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-interactive
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-interactive USER
+        # Opens an interactive SSH login (a shell on a pseudo-terminal, no
+        # command) as USER, types "exit" once the shell is up, and prints
+        # everything the client showed. sshd only shows PAM session messages,
+        # such as pam_locker's warning to allowed users, at interactive logins.
+        pw="$(cat /etc/locker-e2e/password)"
+        (sleep 2; echo exit) | LC_ALL=C.UTF-8 timeout 30 sshpass -p "$pw" ssh -tt \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o PubkeyAuthentication=no -o PreferredAuthentications=password \
+            -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20 \
+            "$1@127.0.0.1" 2>&1
+
+- name: write helper t-session
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-session
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-session start NAME USER COMMAND
+        #        t-session stop NAME
+        #        t-session log NAME
+        # start opens an SSH login with a pseudo-terminal as USER in the
+        # background, runs COMMAND in it and then keeps the session open and
+        # idle for up to an hour, so lockerd sees a real logind session with a
+        # TTY. It returns once COMMAND has finished, printing its output; the
+        # session's output is kept in /run/t-session/NAME.log and the client's
+        # pid in /run/t-session/NAME.pid. stop kills the client, which closes
+        # the connection and ends the session.
+        set -u
+        dir=/run/t-session
+        mkdir -p "$dir"
+        case "${1:-}" in
+        start)
+            name="$2" user="$3" cmd="$4"
+            pw="$(cat /etc/locker-e2e/password)"
+            : >"$dir/$name.log"
+            # The client reads from a pipe that never closes, so the remote
+            # terminal gets no input and never sees end-of-file.
+            setsid bash -c '
+                sleep 3600 | LC_ALL=C.UTF-8 sshpass -p "$0" ssh -tt \
+                    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o PubkeyAuthentication=no -o PreferredAuthentications=password \
+                    -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20 \
+                    -o ServerAliveInterval=5 \
+                    "$1@127.0.0.1" "$2; echo T_SESSION_READY; exec sleep 3600"
+            ' "$pw" "$user" "$cmd" >"$dir/$name.log" 2>&1 </dev/null &
+            echo $! >"$dir/$name.pid"
+            for _ in $(seq 1 150); do
+                if grep -q T_SESSION_READY "$dir/$name.log"; then
+                    grep -v -e '^Warning: Permanently added' -e T_SESSION_READY "$dir/$name.log"
+                    exit 0
+                fi
+                kill -0 "$(cat "$dir/$name.pid")" 2>/dev/null || break
+                sleep 0.2
+            done
+            echo "t-session: session $name did not become ready" >&2
+            cat "$dir/$name.log" >&2
+            exit 1
+            ;;
+        stop)
+            name="$2"
+            pid="$(cat "$dir/$name.pid" 2>/dev/null)" || exit 0
+            kill -TERM -- "-$pid" 2>/dev/null
+            for _ in $(seq 1 50); do
+                kill -0 -- "-$pid" 2>/dev/null || break
+                sleep 0.2
+            done
+            kill -KILL -- "-$pid" 2>/dev/null
+            rm -f "$dir/$name.pid"
+            exit 0
+            ;;
+        log)
+            cat "$dir/$2.log"
+            ;;
+        *)
+            echo "usage: t-session start NAME USER COMMAND | stop NAME | log NAME" >&2
+            exit 2
+            ;;
+        esac
+
+- name: write helper t-reset
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-reset
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-reset
+        # Returns the system to the unlocked baseline every test group starts
+        # from: ends held sessions, restores the installed config (content,
+        # owner and mode), makes sure lockerd is running and releases any lock
+        # as root. Prints the final status. If root cannot release the lock
+        # through lockerd, the lockfile is removed by hand and a WARNING is
+        # printed, so the group fails visibly but later groups still start
+        # clean.
+        for p in /run/t-session/*.pid; do
+            [ -e "$p" ] && t-session stop "$(basename "$p" .pid)"
+        done
+        restart=0
+        cfg=/etc/locker/config.yaml orig=/etc/locker-e2e/config.yaml.orig
+        if [ -f "$orig" ]; then
+            if ! cmp -s "$orig" "$cfg" || [ "$(stat -c '%u:%g %a' "$cfg" 2>/dev/null)" != "0:0 644" ]; then
+                install -o root -g root -m 0644 "$orig" "$cfg"
+                restart=1
+            fi
+        fi
+        if [ "$restart" = 1 ] || ! systemctl is-active --quiet lockerd; then
+            systemctl restart lockerd
+        fi
+        for _ in $(seq 1 50); do
+            if [ -S /run/locker/lockerd.sock ]; then
+                locker status >/dev/null 2>&1
+                [ $? -le 1 ] && break
+            fi
+            sleep 0.2
+        done
+        locker unlock >/dev/null 2>&1
+        if ! locker status >/dev/null 2>&1 || [ -e /var/lib/locker/locker.lock ]; then
+            echo "WARNING: root could not release the lock through lockerd; removing the lockfile by hand"
+            locker status
+            ls -l /var/lib/locker
+            rm -f /var/lib/locker/locker.lock
+            systemctl restart lockerd
+            sleep 1
+        fi
+        rm -f /var/lib/locker/locker.lock.corrupt-* /var/lib/locker/.t-*
+        locker status
+
+- name: write helper t-lockfile
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-lockfile
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-lockfile MODE [OWNER] < CONTENT
+        # Replaces /var/lib/locker/locker.lock with CONTENT from stdin, with the
+        # given octal MODE and OWNER (default root), in one rename, the way an
+        # external tool (or an attacker with write access) would.
+        set -e
+        tmp=/var/lib/locker/.t-lockfile.$$
+        cat >"$tmp"
+        chown "${2:-root}:root" "$tmp"
+        chmod "$1" "$tmp"
+        mv -f "$tmp" /var/lib/locker/locker.lock
+
+- name: write helper t-expect
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-expect
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-expect PATH TYPE OWNER:GROUP MODE
+        # Checks that PATH is a TYPE (file, dir or socket, never a symlink) with
+        # the given owner, group and octal mode. Prints the mismatch and exits 1
+        # otherwise.
+        path="$1" type="$2" owner="$3" mode="$4"
+        case "$type" in
+        file) [ -f "$path" ] && [ ! -L "$path" ] ;;
+        dir) [ -d "$path" ] && [ ! -L "$path" ] ;;
+        socket) [ -S "$path" ] ;;
+        *) echo "t-expect: unknown type $type"; exit 2 ;;
+        esac || { echo "FAIL: $path is not a $type"; exit 1; }
+        got="$(stat -c '%U:%G %a' "$path")"
+        if [ "$got" != "$owner $mode" ]; then
+            echo "FAIL: $path is $got, want $owner $mode"
+            exit 1
+        fi
+        echo "ok: $path $type $owner $mode"
+
+- name: write helper t-pam-check
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-pam-check
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/bin/bash
+        # Usage: t-pam-check [FILE]
+        # Checks that FILE (default /etc/pam.d/sshd) loads pam_locker through
+        # exactly two lines: "account required pam_locker.so" once, as the first
+        # rule of the account stack, and "session optional pam_locker.so" once,
+        # after @include common-session.
+        f="${1:-/etc/pam.d/sshd}"
+        fail() { echo "FAIL: $f: $*"; exit 1; }
+        acct='^account[[:space:]]+required[[:space:]]+pam_locker\.so([[:space:]]|$)'
+        sess='^session[[:space:]]+optional[[:space:]]+pam_locker\.so([[:space:]]|$)'
+        n="$(grep -cE "$acct" "$f")"; [ "$n" = 1 ] || fail "account line appears $n times"
+        n="$(grep -cE "$sess" "$f")"; [ "$n" = 1 ] || fail "session line appears $n times"
+        n="$(grep -v '^[[:space:]]*#' "$f" | grep -c pam_locker)"; [ "$n" = 2 ] || fail "$n active pam_locker lines, want 2"
+        first="$(grep -E '^[[:space:]]*-?account[[:space:]]|^@include[[:space:]]+common-account' "$f" | head -n 1)"
+        echo "$first" | grep -qE "$acct" || fail "first account rule is '$first', not pam_locker"
+        s="$(grep -nE "$sess" "$f" | cut -d: -f1)"
+        i="$(grep -nE '^@include[[:space:]]+common-session([[:space:]]|$)' "$f" | head -n 1 | cut -d: -f1)"
+        [ -n "$i" ] && [ "$s" -gt "$i" ] || fail "session line (line $s) is not after @include common-session (line $i)"
+        echo "ok: $f has each pam_locker line exactly once, account line first"
+
+- name: write helper t-boxcheck
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-boxcheck
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/usr/bin/python3 -I
+        # Usage: t-boxcheck < CAPTURED-OUTPUT
+        # Checks a pam_locker notice captured from an SSH client: the output
+        # holds no escape or other control bytes (besides newline, carriage
+        # return and tab), and every line of the box is exactly 70 terminal
+        # columns wide, counting East Asian wide characters and emoji as two
+        # columns, as the module does. Prints a summary; exits 1 on a problem.
+        import sys
+        import unicodedata
+
+        WIDTH = 70
+
+
+        def width(s):
+            w = 0
+            for ch in s:
+                if unicodedata.category(ch) in ("Mn", "Me", "Cf") or ch == "​":
+                    continue
+                w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            return w
+
+
+        data = sys.stdin.buffer.read()
+        bad = sorted({b for b in data if (b < 0x20 and b not in (0x09, 0x0A, 0x0D)) or b == 0x7F})
+        if bad:
+            print("FAIL: control bytes in output: " + ", ".join("0x%02x" % b for b in bad))
+            sys.exit(1)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as err:
+            print("FAIL: output is not valid UTF-8: %s" % err)
+            sys.exit(1)
+        box = [l.rstrip("\r") for l in text.split("\n") if l[:1] in ("┌", "│", "├", "└")]
+        if len(box) < 6:
+            print("FAIL: no notice box found (%d box lines)" % len(box))
+            sys.exit(1)
+        for l in box:
+            if width(l) != WIDTH:
+                print("FAIL: box line is %d columns, want %d: %r" % (width(l), WIDTH, l))
+                sys.exit(1)
+        if not (box[0].startswith("┌") and box[-1].startswith("└")):
+            print("FAIL: the box is not closed")
+            sys.exit(1)
+        print("box ok: %d lines, all %d columns, no control bytes" % (len(box), WIDTH))
+
+- name: write helper t-hostile
+  node: target
+  step:
+    type: file_create
+    options:
+      path: /usr/local/bin/t-hostile
+      overwrite: true
+      mode: "0755"
+      contents: |
+        #!/usr/bin/python3 -I
+        # Usage: t-hostile reason | lockfile
+        # reason prints a lock reason built to break a terminal notice: ANSI
+        # colour and screen-clear escapes, an OSC title sequence, BEL, carriage
+        # return, backspace, CJK text, emoji and a 300-character run.
+        # lockfile prints a lockfile (JSON) whose user, email and reason all
+        # carry such text, for writing with t-lockfile, which bypasses the
+        # sanitising lockerd does on the way in.
+        import datetime
+        import json
+        import pwd
+        import sys
+
+        reason = ("evil\x1b[31mRED\x1b[0m\x1b[2J bell\x07 cr\rX bs\x08 "
+                  "\x1b]0;pwned\x07 中文の理由 🔒🚧 " + "L" * 300)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if sys.argv[1:] == ["reason"]:
+            sys.stdout.write(reason)
+        elif sys.argv[1:] == ["lockfile"]:
+            json.dump({
+                "user": "alice\x1b[2J\x1b[H",
+                "uid": pwd.getpwnam("alice").pw_uid,
+                "email": "alice\x1b[5m@example.com",
+                "reason": reason,
+                "unlock_on_exit": False,
+                "unlock_time": (now + datetime.timedelta(minutes=10)).isoformat(),
+                "locked_at": now.isoformat(),
+            }, sys.stdout)
+        else:
+            sys.exit("usage: t-hostile reason | lockfile")

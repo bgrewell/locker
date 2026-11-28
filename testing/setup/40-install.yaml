@@ -1,0 +1,27 @@
+# Installs with the repository's own installer in local-artifact mode. The
+# output is kept for the install tests.
+- name: install locker with install.sh --from-dir
+  node: target
+  step:
+    type: execute
+    options:
+      command: "/root/locker-dist/scripts/install.sh --from-dir /root/locker-dist > /root/install-1.log 2>&1 || { cat /root/install-1.log; exit 1; }"
+      timeout: 180
+
+- name: wait for lockerd and its socket
+  node: target
+  step:
+    type: wait_for
+    options:
+      command: "systemctl is-active --quiet lockerd && test -S /run/locker/lockerd.sock && locker status"
+      timeout: 60
+      interval: 1
+
+# t-reset restores this copy whenever a test changed the config.
+- name: keep a copy of the installed config
+  node: target
+  step:
+    type: execute
+    options:
+      command: "install -o root -g root -m 0644 /etc/locker/config.yaml /etc/locker-e2e/config.yaml.orig"
+      timeout: 30

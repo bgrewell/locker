@@ -1,133 +1,31 @@
----
-suite: Locker End-to-End Tests
-nodes:
-  - name: localhost
-    type: local
-    options:
-      shell: /bin/bash
-  - name: locker-test
-    type: lxd
-    options:
-      image: ubuntu:24.04
-      type: container
-setup:
-  - name: ensure sshpass is installed
-    node: localhost
-    step:
-      type: apt
-      options:
-        packages:
-          - sshpass
-  - name: ensure dns is working
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: 'until nslookup github.com &>/dev/null; do sleep 1; done'
-  - name: install locker
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: "bash -o pipefail -c 'curl -fSL https://bgrewell.github.io/locker/install.sh | bash'"
-  - name: create user bob
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: "useradd -m -s /bin/bash bob && echo 'bob:password123' | chpasswd"
-  - name: create user jim
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: "useradd -m -s /bin/bash jim && echo 'jim:password123' | chpasswd"
-  - name: create user tom
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: "useradd -m -s /bin/bash tom && echo 'tom:password123' | chpasswd"
-  - name: ensure password login is allowed
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: "rm /etc/ssh/sshd_config.d/60-cloudimg-settings.conf"
-  - name: restart ssh
-    node: locker-test
-    step:
-      type: execute
-      options:
-        command: "systemctl restart ssh"
+# Locker end-to-end suite: the r1 acceptance gate.
+#
+# Builds locker, lockerd and pam_locker.so from the working tree on the host,
+# pushes them into a throwaway LXD ubuntu:24.04 container, installs them with
+# the repository's own scripts/install.sh --from-dir and then drives real SSH
+# logins (sshpass + ssh to 127.0.0.1 inside the container) through sshd, PAM
+# and the module.
+#
+# Run it with `make test-e2e`, or directly:
+#
+#   dart -c testing/locker-e2e.yaml --vars run_id=$(date +%s) -r junit:build/e2e-junit.xml
+#
+# run_id makes the container name unique (locker-e2e-<run_id>); it defaults to
+# "dev" for manual --setup-only / --teardown-only work. DART deletes the
+# container at the end of every run, including runs with failing tests. See
+# testing/README.md for the layout, the helpers and how to debug.
+#
+# Fragments are spliced in lexical filename order, so the numeric prefixes set
+# the order. Fragment files must not start with a "---" separator.
+suite: Locker r1 acceptance (end-to-end)
 
-tests:
-  - name: verify locker is installed
-    node: locker-test
-    type: execute
-    options:
-      command: "locker -h"
-      evaluate:
-        exit_code: 0
-  - name: test
-    node: localhost
-    type: execute
-    options:
-      command: "whoami"
-      evaluate:
-        match: "ben"
-  - name: ssh to locker-test as bob
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no bob@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') whoami"
-      evaluate:
-        match: "bob"
-        exit_code: 0
-  - name: ssh to locker-test as jim
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no jim@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') whoami"
-      evaluate:
-        match: "jim"
-        exit_code: 0
-  - name: lock system as jim
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no jim@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') locker lock -r test -u tom"
-      evaluate:
-        contains: "System locked."
-        exit_code: 0
-  - name: ssh to locker-test as disallowed user bob
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no bob@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') echo test"
-      evaluate:
-        exit_code: 255
-  - name: ssh to locker-test as allowed user tom
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no tom@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') echo test"
-      evaluate:
-        match: test
-        exit_code: 0
-  - name: unlock system as jim
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no jim@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') unlock"
-      evaluate:
-        contains: "System unlocked."
-        exit_code: 0
-  - name: verify bob can again access the system
-    node: localhost
-    type: execute
-    options:
-      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no bob@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') echo test"
-      evaluate:
-        match: test
-        exit_code: 0
+vars:
+  run_id: "dev"
+  # Shared password of every test account, root included. The container is
+  # private to the run and deleted afterwards.
+  password: "locker-e2e-pw"
+
+nodes: !!load_from(nodes)
+setup: !!load_from(setup)
+tests: !!load_from(tests)
+teardown: !!load_from(teardown)

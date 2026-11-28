@@ -1,0 +1,17 @@
+# Everything is built on the host from the working tree. The container never
+# needs network access to GitHub.
+- name: build dist from the working tree
+  node: host
+  step:
+    type: execute
+    options:
+      command: "make -C .. dist"
+      timeout: 900
+
+- name: package dist for the container
+  node: host
+  step:
+    type: execute
+    options:
+      command: "mkdir -p ../build/e2e && tar -C ../build/dist -czf ../build/e2e/locker-dist.tar.gz ."
+      timeout: 120
