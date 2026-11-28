@@ -1,12 +1,64 @@
 [Unit]
 Description=Locker Daemon (lockerd)
-After=network.target
+Documentation=https://github.com/bgrewell/locker
+# lockerd looks up the locker group and its callers through NSS (SSSD, LDAP). If the group lookup still fails at
+# start-up, lockerd serves a root-only socket and retries in the background.
+Wants=nss-user-lookup.target
+After=nss-user-lookup.target
 
 [Service]
 Type=simple
 ExecStart=/opt/locker/bin/lockerd
 Restart=on-failure
 RestartSec=10
+
+# lockerd runs as root: it writes the lockfile the PAM module trusts, reads every caller's /proc/<pid>/cgroup and
+# asks SSSD for mail addresses, which SSSD only answers for root by default.
+UMask=0022
+
+# /run/locker holds the API socket. The directory is root:root 0755 so members of the locker group can reach the
+# socket, which lockerd makes root:locker 0660; nobody but root can write to the directory.
+RuntimeDirectory=locker
+RuntimeDirectoryMode=0755
+# /var/lib/locker holds the lockfile, which must survive reboots.
+StateDirectory=locker
+StateDirectoryMode=0755
+
+# Sandboxing. The runtime and state directories above stay writable under ProtectSystem=strict. If
+# lock_file_location or socket_path is moved elsewhere, add its directory with ReadWritePaths= in a drop-in.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# PrivateDevices stays off: idle detection stats the holder's terminal under /dev/pts. Stat needs no device
+# access, so the device cgroup can still be closed.
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# ProtectProc= and ProcSubset= stay at their defaults: lockerd reads /proc/<pid>/cgroup of other users' processes
+# to find their login session, and /proc/sys/kernel/random/boot_id to tie a lock to the current boot.
+# Only unix sockets: the API socket, D-Bus (loginctl, dbus-send) and NSS (SSSD, nscd, systemd-userdb). A host
+# whose NSS talks to LDAP directly would need AF_INET and AF_INET6 added, and IPAddressDeny= cleared, in a drop-in.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# CAP_CHOWN gives the socket to the locker group, which root is not a member of. Nothing else needs a capability:
+# every file lockerd writes is in a root-owned directory, and reading /proc/<pid>/cgroup, stat-ing terminals and
+# talking to logind and SSSD over D-Bus are unprivileged.
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=
 
 [Install]
 WantedBy=multi-user.target

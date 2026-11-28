@@ -95,11 +95,6 @@ func (c *cli) runLock(sc *stencil.Context) (int, error) {
 		return 0, err
 	}
 
-	sessionID, tty, user, uid, err := c.session()
-	if err != nil {
-		return 0, fmt.Errorf("cannot determine your login session: %w", err)
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
 	client, closeConn, err := c.connect(ctx)
@@ -111,18 +106,16 @@ func (c *cli) runLock(sc *stencil.Context) (int, error) {
 	}()
 
 	if opts.email == "" {
-		email, err := getUserEmail(ctx, client, user)
+		email, err := getUserEmail(ctx, client)
 		if err != nil && sc.Flags.Bool("verbose") {
 			c.errorf("note: continuing without a contact email: %v", err)
 		}
 		opts.email = email
 	}
 
+	// lockerd identifies the caller, its login session and its terminal from the socket's peer credentials, so
+	// the deprecated identity fields of the request are left empty.
 	req := &api.LockRequest{
-		User:          user,
-		Uid:           int32(uid),
-		Tty:           tty,
-		SessionId:     sessionID,
 		AllowedUsers:  opts.allowedUsers,
 		AllowedGroups: opts.allowedGroups,
 		Reason:        opts.reason,
@@ -143,12 +136,12 @@ func (c *cli) runLock(sc *stencil.Context) (int, error) {
 	return exitOK, err
 }
 
-// getUserEmail asks lockerd for the contact email of username. It returns an empty address and no error when
-// lockerd knows none, and an error when the lookup fails.
-func getUserEmail(ctx context.Context, client api.LockerServiceClient, username string) (string, error) {
-	resp, err := client.Email(ctx, &api.EmailRequest{Username: username})
+// getUserEmail asks lockerd for the caller's contact email; lockerd identifies the caller itself. It returns an
+// empty address and no error when lockerd knows none, and an error when the lookup fails.
+func getUserEmail(ctx context.Context, client api.LockerServiceClient) (string, error) {
+	resp, err := client.Email(ctx, &api.EmailRequest{})
 	if err != nil {
-		return "", rpcError("look up the email address of "+username, err)
+		return "", rpcError("look up your email address", err)
 	}
 	if !resp.GetFound() {
 		return "", nil

@@ -21,6 +21,7 @@ import (
 
 	"locker/internal/config"
 	"locker/internal/lock"
+	"locker/internal/safeexec"
 )
 
 // UnknownHolder is the user reported by Status while the system is held by an unreadable lockfile.
@@ -43,12 +44,17 @@ type LockController interface {
 	Lock(lf *lock.LockFile) error
 	// Unlock releases the current lock. It returns ErrNotLocked if no lock is held.
 	Unlock() error
+	// UnlockIf releases the current lock if check, called with a copy of the current lockfile while the lock
+	// state is held, returns nil; otherwise it returns check's error and keeps the lock. check receives nil when
+	// the system is held by an unreadable lockfile. A nil check always allows the unlock. It returns ErrNotLocked
+	// if no lock is held.
+	UnlockIf(check UnlockCheck) error
 	// Status returns the current lock status and a copy of the current lockfile, if any.
 	Status() (status lock.LockStatus, lf *lock.LockFile, err error)
 	// Authorize checks whether the caller may change the lock.
 	Authorize() error
-	// GetUserEmail looks up the email address of a user.
-	GetUserEmail(username string) (string, error)
+	// GetUserEmail looks up the email address of a user. It gives up when ctx ends.
+	GetUserEmail(ctx context.Context, username string) (string, error)
 }
 
 // Confirm that StandardLockController implements LockController
@@ -214,14 +220,33 @@ func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 	return nil
 }
 
+// UnlockCheck decides whether the lock held by holder may be released. holder is a copy of the current lockfile,
+// or nil when the system is held by an unreadable lockfile.
+type UnlockCheck func(holder *lock.LockFile) error
+
 // Unlock removes the lockfile from disk and stops the processing loop. An unreadable lockfile is moved aside to
 // "<path>.corrupt-<timestamp>" instead of being deleted.
 func (lc *StandardLockController) Unlock() error {
+	return lc.UnlockIf(nil)
+}
+
+// UnlockIf is Unlock guarded by check, which runs while the lock state is held so that the lock it approves is
+// the lock that is released.
+func (lc *StandardLockController) UnlockIf(check UnlockCheck) error {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 
 	if !lc.lockedLocked() {
 		return ErrNotLocked
+	}
+	if check != nil {
+		var cur *lock.LockFile
+		if lc.lockfile != nil {
+			cur = cloneLockfile(lc.lockfile)
+		}
+		if err := check(cur); err != nil {
+			return err
+		}
 	}
 	holder := lc.holderLocked()
 	if err := lc.unlockLocked(); err != nil {
@@ -714,17 +739,32 @@ func cloneLockfile(lf *lock.LockFile) *lock.LockFile {
 	return &cp
 }
 
-// GetUserEmail attempts to obtain the user's email by invoking dbus-send.
-// It executes the command and parses its output for a valid email address.
-func (lc *StandardLockController) GetUserEmail(userName string) (string, error) {
+// EmailTimeout bounds each email lookup.
+const EmailTimeout = 5 * time.Second
 
-	// Validate the username to allow only letters, digits, underscores, and hyphens.
-	validUser := regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	if !validUser.MatchString(userName) {
+// validEmailUser matches the user names GetUserEmail passes to dbus-send: letters, digits, underscores and
+// hyphens.
+var validEmailUser = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// GetUserEmail asks SSSD's InfoPipe for the mail attribute of userName with dbus-send and returns the first
+// address in the reply. lockerd runs as root, so dbus-send is run directly rather than through sudo, which would
+// also be blocked by the unit's NoNewPrivileges setting. dbus-send is resolved in the fixed system directories of
+// safeexec.Dirs and is killed when ctx ends or after EmailTimeout.
+func (lc *StandardLockController) GetUserEmail(ctx context.Context, userName string) (string, error) {
+	if !validEmailUser.MatchString(userName) {
 		return "", errors.New("invalid username format")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	path, err := safeexec.Lookup("dbus-send")
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, EmailTimeout)
+	defer cancel()
 
-	cmd := exec.Command("sudo", "dbus-send",
+	cmd := exec.CommandContext(ctx, path,
 		"--print-reply",
 		"--system",
 		"--dest=org.freedesktop.sssd.infopipe",
@@ -733,6 +773,8 @@ func (lc *StandardLockController) GetUserEmail(userName string) (string, error) 
 		"string:"+userName,
 		"array:string:mail",
 	)
+	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C"}
+	cmd.WaitDelay = time.Second
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

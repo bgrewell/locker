@@ -73,16 +73,18 @@ func (StatusResponse_LockState) EnumDescriptor() ([]byte, []int) {
 	return file_locker_proto_rawDescGZIP(), []int{5, 0}
 }
 
-// Request message for the Lock method.
+// Request message for the Lock method. lockerd identifies the caller from the unix socket's peer credentials
+// (SO_PEERCRED): the lock holder is the caller's user, and the session and terminal are those of the caller's
+// process. The user, uid, tty and session_id fields are kept for wire compatibility only.
 type LockRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The user initiating the lock.
+	// Deprecated: ignored by lockerd, which records the caller's user from the peer credentials.
 	User string `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`
-	// The user's id
+	// Deprecated: ignored by lockerd, which records the caller's uid from the peer credentials.
 	Uid int32 `protobuf:"varint,2,opt,name=uid,proto3" json:"uid,omitempty"`
-	// The tty (terminal) identifier.
+	// Deprecated: ignored by lockerd, which asks logind for the terminal of the caller's session.
 	Tty string `protobuf:"bytes,3,opt,name=tty,proto3" json:"tty,omitempty"`
-	// The session identifier.
+	// Deprecated: ignored by lockerd, which derives the session from the caller's process.
 	SessionId string `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// List of allowed users.
 	AllowedUsers []string `protobuf:"bytes,5,rep,name=allowed_users,json=allowedUsers,proto3" json:"allowed_users,omitempty"`
@@ -637,8 +639,9 @@ func (x *AuthorizeResponse) GetReason() string {
 
 // Request email address associated with the user.
 type EmailRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Username      string                 `protobuf:"bytes,1,opt,name=username,proto3" json:"username,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The user to look up; empty means the caller. Only root may look up another user.
+	Username      string `protobuf:"bytes,1,opt,name=username,proto3" json:"username,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

@@ -1,4 +1,15 @@
 // Package server implements the LockerService gRPC API on top of a controller.LockController.
+//
+// Every RPC must arrive over a connection authenticated by peercred.TransportCredentials; the caller's identity is
+// taken from the kernel-reported peer credentials, never from the request. The authorization rules are:
+//
+//   - Lock: root or a member of the locker group (DefaultLockerGroup). The holder is the caller's user, and the
+//     session and terminal are those of the caller's process.
+//   - Unlock: the lock holder or root. Only root may clear an unreadable lockfile.
+//   - Status and Authorize: any authenticated caller.
+//   - Email: the caller's own address, or anyone's for root.
+//
+// RPCs without peer credentials fail with codes.Unauthenticated and refused RPCs with codes.PermissionDenied.
 package server
 
 import (
@@ -25,10 +36,17 @@ type LockerServiceServerImpl struct {
 	// Embed the generated UnimplementedLockerServiceServer for forward compatibility.
 	locker.UnimplementedLockerServiceServer
 
-	// Use your LockController to handle operations.
 	ctrl controller.LockController
 	log  *zap.Logger
 	now  func() time.Time
+
+	userName     UserNameFunc
+	groups       GroupsFunc
+	sessionOf    SessionOfFunc
+	querySession SessionQueryFunc
+	userSession  UserSessionFunc
+	managerUID   ManagerUIDFunc
+	lockerGroup  string
 }
 
 // Option configures optional dependencies of a LockerServiceServerImpl.
@@ -44,7 +62,8 @@ func WithClock(now func() time.Time) Option {
 }
 
 // NewLockerServiceServer creates a new gRPC server implementation backed by ctrl. The controller's lifecycle
-// (Start/Stop) is owned by the caller.
+// (Start/Stop) is owned by the caller. By default users and groups are resolved through NSS, a caller's session
+// is read from its cgroup and checked with logind, and the locker group is DefaultLockerGroup; opts replace these.
 func NewLockerServiceServer(ctrl controller.LockController, log *zap.Logger, opts ...Option) locker.LockerServiceServer {
 	if log == nil {
 		log = zap.NewNop()
@@ -54,6 +73,7 @@ func NewLockerServiceServer(ctrl controller.LockController, log *zap.Logger, opt
 		log:  log,
 		now:  time.Now,
 	}
+	defaultIdentity(s)
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -91,9 +111,6 @@ func validateLockRequest(req *locker.LockRequest) error {
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "missing lock request")
 	}
-	if req.Uid < 0 {
-		return status.Errorf(codes.InvalidArgument, "uid must not be negative, got %d", req.Uid)
-	}
 	if req.UnlockTime.AsDuration() < 0 {
 		return status.Error(codes.InvalidArgument, "unlock time must not be negative")
 	}
@@ -113,11 +130,12 @@ type sanitizedLock struct {
 }
 
 // sanitizeLockRequest strips control characters from every text field of req, caps the free-text fields and
-// validates the names. The reason and email are truncated to termtext.MaxReasonRunes and termtext.MaxEmailRunes.
-// The user and every allowed user or group must be a non-empty name of at most termtext.MaxUserRunes runes once
-// sanitised; otherwise an InvalidArgument error is returned. Blank list entries are dropped.
-func sanitizeLockRequest(req *locker.LockRequest) (sanitizedLock, error) {
-	user, err := sanitizeName("user", req.User)
+// validates the names. holder is the caller's user name, which replaces the deprecated User field of req. The
+// reason and email are truncated to termtext.MaxReasonRunes and termtext.MaxEmailRunes. The holder and every
+// allowed user or group must be a non-empty name of at most termtext.MaxUserRunes runes once sanitised; otherwise
+// an InvalidArgument error is returned. Blank list entries are dropped.
+func sanitizeLockRequest(req *locker.LockRequest, holder string) (sanitizedLock, error) {
+	user, err := sanitizeName("user", holder)
 	if err != nil {
 		return sanitizedLock{}, err
 	}
@@ -180,29 +198,50 @@ func sanitizeNames(kind string, names []string) ([]string, error) {
 	return out, nil
 }
 
-// Lock validates and sanitises the request and asks the controller to take the lock. Every text field is
+// Lock takes the lock for the caller. The holder's name and uid come from the peer credentials, and the session
+// and terminal from the caller's process, so the deprecated User, Uid, SessionId and Tty fields of req are
+// ignored. Only root and members of the locker group may lock. A lock that unlocks on logout or when idle needs
+// the caller to run in a login session of its own; otherwise FailedPrecondition is returned. Every text field is
 // stripped of control characters and capped in length before it is stored, because it is later shown to other
 // users at login. Malformed requests are rejected with InvalidArgument.
 func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequest) (*locker.LockResponse, error) {
-	if err := validateLockRequest(req); err != nil {
-		s.log.Info("Lock RPC rejected", zap.Error(err))
-		return nil, err
-	}
-	clean, err := sanitizeLockRequest(req)
+	c, err := s.identify(ctx, "Lock")
 	if err != nil {
-		s.log.Info("Lock RPC rejected", zap.Int32("uid", req.Uid), zap.Error(err))
 		return nil, err
 	}
-	s.log.Info("Lock RPC called",
-		zap.String("user", clean.user),
-		zap.Int32("uid", req.Uid),
+	if err := s.requireLocker(ctx, c); err != nil {
+		return nil, err
+	}
+	if err := validateLockRequest(req); err != nil {
+		s.log.Info("Lock RPC rejected", append(c.fields(), zap.Error(err))...)
+		return nil, err
+	}
+	clean, err := sanitizeLockRequest(req, c.user)
+	if err != nil {
+		s.log.Info("Lock RPC rejected", append(c.fields(), zap.Error(err))...)
+		return nil, err
+	}
+
+	needSession := req.UnlockOnExit || req.UnlockAfterIdle.AsDuration() > 0
+	sessionID, tty, err := s.callerSession(ctx, c)
+	if err != nil {
+		if needSession {
+			return nil, s.sessionError(c, err)
+		}
+		s.log.Debug("Lock RPC: no session recorded", append(c.fields(), zap.Error(err))...)
+		sessionID, tty = "", ""
+	}
+
+	s.log.Info("Lock RPC called", append(c.fields(),
+		zap.String("session", sessionID),
+		zap.String("tty", tty),
 		zap.Int("allowed_users", len(clean.allowedUsers)),
 		zap.Int("allowed_groups", len(clean.allowedGroups)),
 		zap.Bool("unlock_on_exit", req.UnlockOnExit),
 		zap.Duration("unlock_time", req.UnlockTime.AsDuration()),
 		zap.Duration("unlock_after_idle", req.UnlockAfterIdle.AsDuration()),
 		zap.Int("reason_len", utf8.RuneCountInString(clean.reason)),
-	)
+	)...)
 
 	now := s.now()
 	unlockTime := time.Time{}
@@ -212,11 +251,11 @@ func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequ
 
 	lf := &lock.LockFile{
 		User:          clean.user,
-		UID:           int(req.Uid),
+		UID:           int(c.creds.UID),
 		Reason:        clean.reason,
 		Email:         clean.email,
-		Session:       termtext.Sanitize(req.SessionId, termtext.MaxUserRunes),
-		TTY:           termtext.Sanitize(req.Tty, termtext.MaxUserRunes),
+		Session:       sessionID,
+		TTY:           termtext.Sanitize(tty, termtext.MaxUserRunes),
 		UnlockTime:    unlockTime,
 		UnlockOnExit:  req.UnlockOnExit,
 		UnlockOnIdle:  req.UnlockAfterIdle.AsDuration(),
@@ -225,8 +264,13 @@ func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequ
 		LockedAt:      now,
 	}
 
+	// A client that gave up waiting must not end up holding a lock it was told it did not get.
+	if err := ctx.Err(); err != nil {
+		s.log.Info("Lock RPC abandoned by the client before locking", append(c.fields(), zap.Error(err))...)
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := s.ctrl.Lock(lf); err != nil {
-		s.log.Info("Lock RPC refused", zap.Error(err))
+		s.log.Info("Lock RPC refused", append(c.fields(), zap.Error(err))...)
 		return nil, s.toStatus("Lock", err)
 	}
 
@@ -236,15 +280,31 @@ func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequ
 	}, nil
 }
 
-// Implement Unlock. No parameters, so simply forward the call.
+// Unlock releases the lock. The lock holder and root may unlock; anyone else gets PermissionDenied naming the
+// holder. Only root may clear an unreadable lockfile. The holder is checked while the controller holds the lock
+// state, so a lock taken by someone else in the meantime is never released by mistake.
 func (s *LockerServiceServerImpl) Unlock(ctx context.Context, req *locker.UnlockRequest) (*locker.UnlockResponse, error) {
-	s.log.Info("Unlock RPC called")
-
-	err := s.ctrl.Unlock()
+	creds, err := s.authenticate(ctx, "Unlock")
 	if err != nil {
-		s.log.Info("Unlock RPC refused", zap.Error(err))
+		return nil, err
+	}
+	c := caller{creds: creds}
+	if name, err := s.userName(ctx, creds.UID); err == nil {
+		c.user = name
+	} else {
+		s.log.Debug("Unlock RPC: cannot resolve the caller's user name", append(c.fields(), zap.Error(err))...)
+	}
+	s.log.Info("Unlock RPC called", c.fields()...)
+
+	if err := s.ctrl.UnlockIf(unlockCheck(c)); err != nil {
+		if status.Code(err) == codes.PermissionDenied {
+			s.log.Warn("Unlock RPC refused", append(c.fields(), zap.Error(err))...)
+		} else {
+			s.log.Info("Unlock RPC refused", append(c.fields(), zap.Error(err))...)
+		}
 		return nil, s.toStatus("Unlock", err)
 	}
+	s.log.Info("Unlock RPC succeeded", c.fields()...)
 
 	return &locker.UnlockResponse{
 		Success: true,
@@ -256,6 +316,9 @@ func (s *LockerServiceServerImpl) Unlock(ctx context.Context, req *locker.Unlock
 // remaining until the automatic unlock (never negative) and is unset when no unlock time was requested;
 // UnlockAfterIdle is unset when idle unlocking is disabled.
 func (s *LockerServiceServerImpl) Status(ctx context.Context, req *locker.StatusRequest) (*locker.StatusResponse, error) {
+	if _, err := s.authenticate(ctx, "Status"); err != nil {
+		return nil, err
+	}
 	lockStatus, lockfile, err := s.ctrl.Status()
 	if err != nil {
 		return nil, s.toStatus("Status", err)
@@ -301,9 +364,13 @@ func (s *LockerServiceServerImpl) lockedStatus(lf *lock.LockFile) *locker.Status
 	return resp
 }
 
-// Implement Authorize. Check if a given username is authorized.
+// Authorize is a placeholder that reports every user as authorized; the PAM module reads the lockfile directly.
+// Any authenticated caller may use it.
 func (s *LockerServiceServerImpl) Authorize(ctx context.Context, req *locker.AuthorizeRequest) (*locker.AuthorizeResponse, error) {
-	s.log.Info("Authorize RPC called", zap.String("username", req.Username))
+	if _, err := s.authenticate(ctx, "Authorize"); err != nil {
+		return nil, err
+	}
+	s.log.Info("Authorize RPC called", zap.String("username", req.GetUsername()))
 
 	// TODO: This shouldn't be needed as the PAM module is the only thing that checks authorization and it does so
 	//       by accessing the lockfile directly in order to improve responsiveness. This is just a placeholder for now.
@@ -318,12 +385,25 @@ func (s *LockerServiceServerImpl) Authorize(ctx context.Context, req *locker.Aut
 	}, nil
 }
 
-// Email returns the contact email address the controller knows for the requested user. Found is false when the
-// user has no address.
+// Email returns the contact email address the controller knows for the requested user, or for the caller when
+// no username is given. Only root may look up another user's address; anyone else gets PermissionDenied. Found is
+// false when the user has no address.
 func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRequest) (*locker.EmailResponse, error) {
-	s.log.Info("Email RPC called", zap.String("username", req.Username))
+	c, err := s.identify(ctx, "Email")
+	if err != nil {
+		return nil, err
+	}
+	target := req.GetUsername()
+	if target == "" {
+		target = c.user
+	}
+	if target != c.user && !c.creds.IsRoot() {
+		s.log.Warn("Email RPC refused: another user's address", append(c.fields(), zap.String("username", target))...)
+		return nil, status.Error(codes.PermissionDenied, "you may only look up your own email address")
+	}
+	s.log.Debug("Email RPC called", append(c.fields(), zap.String("username", target))...)
 
-	email, err := s.ctrl.GetUserEmail(req.Username)
+	email, err := s.ctrl.GetUserEmail(ctx, target)
 	if err != nil {
 		return nil, s.toStatus("Email", err)
 	}

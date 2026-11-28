@@ -35,7 +35,7 @@ func TestLoad(t *testing.T) {
 		LockFileLocation: "/run/locker/locker.lock",
 		LogLevel:         "debug",
 		FailOpen:         true,
-		GRPCAddress:      "127.0.0.1:6000",
+		SocketPath:       "/run/lockerd/test.sock",
 		BypassUsers:      []string{"root", "ops"},
 		BypassGroups:     []string{"wheel"},
 	}
@@ -62,7 +62,7 @@ func TestLoad(t *testing.T) {
 			content: ptr(`lock_file_location: /run/locker/locker.lock
 log_level: debug
 fail_open: true
-grpc_address: "127.0.0.1:6000"
+socket_path: /run/lockerd/test.sock
 bypass_users: [root, ops]
 bypass_groups: [wheel]
 `),
@@ -108,8 +108,37 @@ bypass_groups: [wheel]
 			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "log_level",
 		},
 		{
-			name: "empty grpc address", content: ptr("grpc_address: \"\"\n"), opts: []Option{self},
-			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "grpc_address",
+			name: "deprecated grpc address keeps other keys", content: ptr("log_level: warn\ngrpc_address: \"localhost:5128\"\n"),
+			opts: []Option{self}, want: partial, wantErr: ErrDeprecatedConfig,
+			wantErrSubstr: "line 2: grpc_address is deprecated and ignored",
+		},
+		{
+			name: "deprecated grpc address names replacement", content: ptr("grpc_address: \"\"\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrDeprecatedConfig, wantErrSubstr: "set socket_path (default /run/locker/lockerd.sock)",
+		},
+		{
+			name: "deprecated key does not hide invalid values", content: ptr("grpc_address: x\nlog_level: loud\n"),
+			opts: []Option{self}, want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "log_level",
+		},
+		{
+			name: "empty socket path", content: ptr("socket_path: \"\"\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "socket_path must not be empty",
+		},
+		{
+			name: "relative socket path", content: ptr("socket_path: run/lockerd.sock\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "socket_path",
+		},
+		{
+			name: "unclean socket path", content: ptr("socket_path: /run/locker/../lockerd.sock\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "clean absolute",
+		},
+		{
+			name: "trailing slash socket path", content: ptr("socket_path: /run/locker/\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "clean absolute",
+		},
+		{
+			name: "root as socket path", content: ptr("socket_path: /\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "socket_path",
 		},
 		{
 			name: "empty bypass user", content: ptr("bypass_users: [root, \"\"]\n"), opts: []Option{self},
@@ -240,9 +269,12 @@ func TestShippedConfigMatchesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
-	got, err := parse(data)
+	got, warnings, err := parse(data)
 	if err != nil {
 		t.Fatalf("parse() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("shipped config has warnings: %q", warnings)
 	}
 	if !reflect.DeepEqual(got, Default()) {
 		t.Errorf("shipped config = %+v, want Default() = %+v", got, Default())
@@ -250,7 +282,7 @@ func TestShippedConfigMatchesDefaults(t *testing.T) {
 
 	// Every key is set explicitly rather than inherited from the defaults, and documented by a comment.
 	lines := strings.Split(string(data), "\n")
-	for _, key := range []string{"lock_file_location", "log_level", "fail_open", "grpc_address", "bypass_users", "bypass_groups"} {
+	for _, key := range []string{"lock_file_location", "log_level", "fail_open", "socket_path", "bypass_users", "bypass_groups"} {
 		idx := -1
 		for i, line := range lines {
 			if strings.HasPrefix(line, key+":") {
@@ -278,6 +310,9 @@ func TestDefaultIsSecure(t *testing.T) {
 	}
 	if !reflect.DeepEqual(d.BypassGroups, []string{"sudo", "admin", "wheel"}) {
 		t.Errorf("Default().BypassGroups = %v, want [sudo admin wheel]", d.BypassGroups)
+	}
+	if d.SocketPath != DefaultSocketPath {
+		t.Errorf("Default().SocketPath = %q, want %q", d.SocketPath, DefaultSocketPath)
 	}
 	if d.LockFileLocation != DefaultLockFileLocation {
 		t.Errorf("Default().LockFileLocation = %q, want %q", d.LockFileLocation, DefaultLockFileLocation)

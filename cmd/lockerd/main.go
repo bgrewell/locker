@@ -1,6 +1,10 @@
 // Command lockerd is the locker daemon. It holds the lock state, serves the gRPC API used by the locker CLI and
 // releases locks when their unlock conditions are met.
 //
+// The API is served only on a unix socket (socket_path, by default /run/locker/lockerd.sock) owned by root and the
+// locker group with mode 0660, and every RPC is authenticated by the caller's kernel-reported credentials
+// (SO_PEERCRED). If the locker group does not exist the socket is restricted to root.
+//
 // Usage:
 //
 //	lockerd [--config PATH]
@@ -16,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
 
@@ -28,6 +31,7 @@ import (
 
 	locker "locker/api/go"
 	"locker/internal/config"
+	"locker/internal/nss"
 	"locker/internal/session"
 	"locker/pkg/controller"
 	"locker/pkg/server"
@@ -36,36 +40,23 @@ import (
 // configEnv names the environment variable that overrides the configuration path when --config is not given.
 const configEnv = "LOCKER_CONFIG"
 
-// NewGRPCServer creates a gRPC server, registers the LockerService, and sets up lifecycle hooks.
-func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, svc locker.LockerServiceServer) (*grpc.Server, error) {
-	server := grpc.NewServer()
-	// Register your service implementation with the gRPC server.
-	locker.RegisterLockerServiceServer(server, svc)
+// NewResolver returns the NSS resolver used to identify callers and to find the locker group.
+func NewResolver() *nss.Resolver {
+	return nss.New()
+}
 
-	// Open a TCP listener on the address specified in your configuration.
-	lis, err := net.Listen("tcp", cfg.GRPCAddress)
-	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", cfg.GRPCAddress, err)
+// NewLockerService returns the LockerService implementation. Callers are resolved through res, and their sessions
+// are checked with sc when it is a *session.Checker.
+func NewLockerService(ctrl controller.LockController, log *zap.Logger, res *nss.Resolver, sc controller.SessionChecker) locker.LockerServiceServer {
+	opts := []server.Option{
+		server.WithUserName(res.UserName),
+		server.WithGroups(res.GroupNames),
+		server.WithLockerGroup(server.DefaultLockerGroup),
 	}
-
-	// Add lifecycle hooks to start and stop the gRPC server.
-	lc.Append(fx.Hook{
-		OnStart: func(ctx context.Context) error {
-			log.Info("Starting gRPC server", zap.String("address", cfg.GRPCAddress))
-			go func() {
-				if err := server.Serve(lis); err != nil {
-					log.Error("gRPC server error", zap.Error(err))
-				}
-			}()
-			return nil
-		},
-		OnStop: func(ctx context.Context) error {
-			log.Info("Stopping gRPC server")
-			server.GracefulStop()
-			return nil
-		},
-	})
-	return server, nil
+	if q, ok := sc.(*session.Checker); ok {
+		opts = append(opts, server.WithSessionQuery(q.Query), server.WithUserSession(q.UserSession))
+	}
+	return server.NewLockerServiceServer(ctrl, log, opts...)
 }
 
 // RegisterControllerLifecycle starts the lock controller (restoring any lock left on disk) when the application
@@ -158,6 +149,9 @@ func loadConfig(path string, explicit bool, getenv func(string) string) (*config
 	}
 
 	switch {
+	case config.IsWarning(loadErr):
+		log.Warn("configuration has deprecated settings, which are ignored; update the file",
+			zap.String("path", path), zap.Error(loadErr))
 	case loadErr != nil:
 		log.Error("failed to load configuration; using secure defaults", zap.String("path", path), zap.Error(loadErr))
 	case explicit && isNotExist(path):
@@ -171,7 +165,7 @@ func loadConfig(path string, explicit bool, getenv func(string) string) (*config
 		zap.String("lock_file_location", cfg.LockFileLocation),
 		zap.String("log_level", cfg.LogLevel),
 		zap.Bool("fail_open", cfg.FailOpen),
-		zap.String("grpc_address", cfg.GRPCAddress),
+		zap.String("socket_path", cfg.SocketPath),
 		zap.Strings("bypass_users", cfg.BypassUsers),
 		zap.Strings("bypass_groups", cfg.BypassGroups),
 	)
@@ -245,7 +239,8 @@ func appOptions(cfg *config.Configuration, log *zap.Logger) fx.Option {
 		fx.Provide(
 			NewSessionChecker,
 			NewController,
-			server.NewLockerServiceServer,
+			NewResolver,
+			NewLockerService,
 			NewGRPCServer,
 		),
 		// The controller hook is registered first so it starts before, and stops after, the gRPC server.

@@ -84,6 +84,18 @@ Or use the shortcut scripts, which pass their arguments on to `locker lock` and 
 
 Flags go after the command (`locker lock -t 1h`, not `locker -t 1h lock`).
 
+The CLI talks to `lockerd` over the unix socket `/run/locker/lockerd.sock`, which is owned by `root` and the `locker` group with mode `0660`. lockerd identifies every caller from the socket's peer credentials, so the lock holder, session and terminal cannot be forged:
+
+| Command | Who may run it |
+|---|---|
+| `locker lock` | `root` and members of the `locker` group (`usermod -aG locker USER`, then log in again) |
+| `locker unlock` | The lock holder and `root`; only `root` can clear an unreadable lockfile |
+| `locker status` | Anyone who can connect to the socket |
+
+Unlocking on logout (the default) and `--idle-time-unlock` need a login session to watch. lockerd uses the session `locker lock` runs in. When it runs outside one (a GNOME or KDE terminal, tmux or screen under the user manager, `systemd-run --user`), lockerd uses your display session, or your only open session. `sudo locker lock` uses the session sudo was run from, even though it belongs to you rather than root; run from a desktop terminal or tmux, it uses your display session or your only open session. If no session can be determined (cron, a service, several open sessions with no display session, or `su` into another user's session), lock with `--no-auto-unlock` without `--idle-time-unlock`, optionally with `--time-unlock` or `--until`.
+
+If the `locker` group cannot be found when lockerd starts, lockerd serves a root-only socket and logs a warning. It keeps looking the group up in the background and opens the socket to the group once it resolves. Lookup failures (for example SSSD down) are retried until lockerd stops. A plain "not found" is retried for the first three minutes, because SSSD that is not ready yet at boot answers the same way. After that, lockerd logs that the group does not exist and stops retrying; create the group and restart lockerd.
+
 ```text
 Commands:
   lock     Lock the system so that only you and the users you allow can log in
@@ -121,6 +133,7 @@ Exit codes:
 | 2 | Usage error, such as an unknown command or an invalid flag value |
 | 3 | The request failed, for example because the system is already locked |
 | 4 | `lockerd` could not be reached |
+| 5 | Permission denied: you are not `root` or in the `locker` group, or you tried to unlock someone else's lock |
 
 ### Lock/Unlock Examples
 
@@ -184,6 +197,11 @@ Session state comes from systemd-logind (`loginctl show-session`):
 
 lockerd logs to stderr (the journal under systemd) at the configured `log_level`, with one line per lock, unlock and automatic unlock naming the holder and the cause.
 
+### Known Limitations
+
+- **Locks taken outside a login session.** When `locker lock` runs in no login session at all (cron, a systemd service), lockerd still falls back to the user's display session, or their only open session. A cron job of a user who is logged in on the desktop therefore takes a lock that unlocks when that desktop session ends, or after the idle time measured on it. Use `--no-auto-unlock` without `--idle-time-unlock` in such jobs.
+- **Helper programs in standard locations only.** lockerd runs `getent`, `id`, `loginctl` and `dbus-send` only from `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, ignoring its `PATH`. On systems that install them elsewhere (NixOS, Guix and other non-FHS layouts) these lookups fail. Users and groups then cannot be resolved, so only root can lock, and sessions and email addresses cannot be looked up.
+
 ### Locker CLI (detailed)
 
 The `locker` (or `lock` and `unlock`) commands allow users to:
@@ -207,11 +225,13 @@ The file must be a regular file (not a symlink) owned by root, not writable by g
 | `lock_file_location` | `/var/lib/locker/locker.lock` | Absolute path of the lockfile. `/var/lib` survives reboots, so a lock does too (unlike `/var/lock`, which is a tmpfs on most distributions). |
 | `log_level` | `info` | lockerd log level: `debug`, `info`, `warn` or `error`. |
 | `fail_open` | `false` | When the lockfile exists but cannot be read or is untrusted: `false` keeps the system locked for everyone except bypass users and groups; `true` lets everyone in. |
-| `grpc_address` | `localhost:5128` | Address lockerd listens on and the CLI connects to. |
+| `socket_path` | `/run/locker/lockerd.sock` | Absolute path of the unix socket lockerd listens on, owned by `root:locker` with mode `0660` (`0600` if the `locker` group does not exist). The CLI always connects to `/run/locker/lockerd.sock`, and the systemd unit only makes `/run/locker` writable, so change this only for testing. A stale socket left at the path is replaced; any other file there stops lockerd from starting. |
 | `bypass_users` | `[root]` | Users who may always log in. `root` is always allowed whatever this list says, even if it is empty or null. |
 | `bypass_groups` | `[sudo, admin, wheel]` | Groups whose members may always log in, so by default every `sudo`, `admin` and `wheel` member can log in during a lock. Groups that do not exist on the system are ignored, so the default covers Debian/Ubuntu (`sudo`, `admin`) and RHEL-family (`wheel`) systems. |
 
 The shipped [`config/config.yaml`](config/config.yaml) sets exactly these defaults.
+
+`grpc_address` is deprecated: lockerd no longer listens on TCP. A file that still sets it loads normally, with every other key applied; the key is ignored and lockerd logs a warning naming its replacement, `socket_path` (the PAM module logs it at debug level). Remove the key to silence the warning.
 
 ---
 

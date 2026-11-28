@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,8 +32,9 @@ type fakeClient struct {
 	email     *api.EmailResponse
 	emailErr  error
 
-	lockReq *api.LockRequest
-	calls   []string
+	lockReq  *api.LockRequest
+	emailReq *api.EmailRequest
+	calls    []string
 }
 
 func (f *fakeClient) Lock(_ context.Context, req *api.LockRequest, _ ...grpc.CallOption) (*api.LockResponse, error) {
@@ -63,8 +65,9 @@ func (f *fakeClient) Status(context.Context, *api.StatusRequest, ...grpc.CallOpt
 	return f.status, nil
 }
 
-func (f *fakeClient) Email(context.Context, *api.EmailRequest, ...grpc.CallOption) (*api.EmailResponse, error) {
+func (f *fakeClient) Email(_ context.Context, req *api.EmailRequest, _ ...grpc.CallOption) (*api.EmailResponse, error) {
 	f.calls = append(f.calls, "Email")
+	f.emailReq = req
 	if f.emailErr != nil {
 		return nil, f.emailErr
 	}
@@ -76,30 +79,22 @@ func (f *fakeClient) Email(context.Context, *api.EmailRequest, ...grpc.CallOptio
 
 // harness runs the CLI against a fake client and captures its output.
 type harness struct {
-	client      *fakeClient
-	connectErr  error
-	sessionErr  error
-	connected   bool
-	closed      bool
-	stdout      bytes.Buffer
-	stderr      bytes.Buffer
-	sessionUser string
+	client     *fakeClient
+	connectErr error
+	connected  bool
+	closed     bool
+	stdout     bytes.Buffer
+	stderr     bytes.Buffer
 }
 
 func newHarness(client *fakeClient) *harness {
-	return &harness{client: client, sessionUser: "alice"}
+	return &harness{client: client}
 }
 
 func (h *harness) run(args ...string) int {
 	c := newCLI(
 		withOutput(&h.stdout, &h.stderr),
 		withClock(func() time.Time { return testNow }),
-		withSessionLookup(func() (string, string, string, int, error) {
-			if h.sessionErr != nil {
-				return "", "", "", 0, h.sessionErr
-			}
-			return "42", "pts/1", h.sessionUser, 1000, nil
-		}),
 		withConnector(func(context.Context) (api.LockerServiceClient, func() error, error) {
 			if h.connectErr != nil {
 				return nil, nil, h.connectErr
@@ -149,8 +144,8 @@ func TestRunLockFlagOrder(t *testing.T) {
 			if req == nil {
 				t.Fatal("Lock was not called")
 			}
-			if req.GetUser() != "alice" || req.GetUid() != 1000 || req.GetTty() != "pts/1" || req.GetSessionId() != "42" {
-				t.Errorf("session fields = %q/%d/%q/%q", req.GetUser(), req.GetUid(), req.GetTty(), req.GetSessionId())
+			if req.GetUser() != "" || req.GetUid() != 0 || req.GetTty() != "" || req.GetSessionId() != "" {
+				t.Errorf("deprecated identity fields sent: %q/%d/%q/%q", req.GetUser(), req.GetUid(), req.GetTty(), req.GetSessionId())
 			}
 			if req.GetReason() != tt.wantReason {
 				t.Errorf("reason = %q, want %q", req.GetReason(), tt.wantReason)
@@ -238,7 +233,8 @@ func TestRunHelpAndVersion(t *testing.T) {
 		{name: "lock help", args: []string{"lock", "--help"}, want: []string{"--time-unlock", "--until", "--no-auto-unlock",
 			"Users allowed to log in while locked", "Groups whose members may log in while locked"}},
 		{name: "lock help short", args: []string{"lock", "-h"}, want: []string{"--idle-time-unlock"}},
-		{name: "status help", args: []string{"status", "--help"}, want: []string{"--json", "1  status only: the system is locked"}},
+		{name: "status help", args: []string{"status", "--help"}, want: []string{"--json", "1  status only: the system is locked",
+			"5  permission denied"}},
 		{name: "help command", args: []string{"help", "unlock"}, want: []string{"Release your lock"}},
 		{name: "version", args: []string{"--version"}, want: []string{"locker dev"}},
 	}
@@ -294,6 +290,9 @@ func TestRunLockEmail(t *testing.T) {
 			if got := slices.Contains(h.client.calls, "Email"); got != tt.wantLookup {
 				t.Errorf("email looked up = %t, want %t", got, tt.wantLookup)
 			}
+			if tt.wantLookup && h.client.emailReq.GetUsername() != "" {
+				t.Errorf("email lookup named %q, want the caller (empty)", h.client.emailReq.GetUsername())
+			}
 			if got := strings.Contains(h.stderr.String(), "continuing without a contact email"); got != tt.wantNote {
 				t.Errorf("note printed = %t, want %t; stderr = %q", got, tt.wantNote, h.stderr.String())
 			}
@@ -307,7 +306,6 @@ func TestRunFailures(t *testing.T) {
 		args       []string
 		client     *fakeClient
 		connectErr error
-		sessionErr error
 		wantExit   int
 		wantStderr string
 	}{
@@ -326,8 +324,24 @@ func TestRunFailures(t *testing.T) {
 		{name: "rpc unavailable", args: []string{"status"},
 			client:   &fakeClient{statusErr: status.Error(codes.Unavailable, "connection reset")},
 			wantExit: exitUnavailable, wantStderr: "cannot get the lock status"},
-		{name: "session lookup fails", args: []string{"lock"}, sessionErr: errors.New("loginctl missing"),
-			wantExit: exitFailed, wantStderr: "cannot determine your login session"},
+		{name: "lock not permitted to connect", args: []string{"lock"}, connectErr: dialError("/x.sock", syscall.EACCES),
+			wantExit: exitPermission, wantStderr: "you must be root or in the 'locker' group"},
+		{name: "status not permitted to connect", args: []string{"status"}, connectErr: dialError("/x.sock", syscall.EACCES),
+			wantExit: exitPermission, wantStderr: "usermod -aG locker $USER, then log in again"},
+		{name: "lock not in group", args: []string{"lock"},
+			client:   &fakeClient{lockErr: status.Error(codes.PermissionDenied, "only root and members of the 'locker' group may lock the system")},
+			wantExit: exitPermission, wantStderr: "cannot lock the system: permission denied: only root and members"},
+		{name: "unlock not holder", args: []string{"unlock"},
+			client:   &fakeClient{unlockErr: status.Error(codes.PermissionDenied, "the lock is held by bob (uid 1001); only they or root can unlock it")},
+			wantExit: exitPermission, wantStderr: "the lock is held by bob (uid 1001)"},
+		{name: "unauthenticated", args: []string{"status"},
+			client:   &fakeClient{statusErr: status.Error(codes.Unauthenticated, "no peer information")},
+			wantExit: exitPermission, wantStderr: "lockerd could not identify you"},
+		{name: "lock without session", args: []string{"lock"},
+			client: &fakeClient{lockErr: status.Error(codes.FailedPrecondition, "no login session could be determined for this lock; "+
+				"lock with --no-auto-unlock (optionally with --time-unlock or --until)")},
+			wantExit: exitFailed, wantStderr: "cannot lock the system: no login session could be determined for this lock; " +
+				"lock with --no-auto-unlock (optionally with --time-unlock or --until)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -337,7 +351,6 @@ func TestRunFailures(t *testing.T) {
 			}
 			h := newHarness(client)
 			h.connectErr = tt.connectErr
-			h.sessionErr = tt.sessionErr
 			if got := h.run(tt.args...); got != tt.wantExit {
 				t.Fatalf("exit = %d, want %d; stderr:\n%s", got, tt.wantExit, h.stderr.String())
 			}
@@ -407,6 +420,11 @@ func TestExitCodeFor(t *testing.T) {
 		{name: "rpc unavailable", err: rpcError("op", status.Error(codes.Unavailable, "down")), want: exitUnavailable},
 		{name: "rpc precondition", err: rpcError("op", status.Error(codes.FailedPrecondition, "locked")), want: exitFailed},
 		{name: "rpc deadline", err: rpcError("op", status.Error(codes.DeadlineExceeded, "slow")), want: exitFailed},
+		{name: "permission", err: fmt.Errorf("%w: x", errPermission), want: exitPermission},
+		{name: "rpc permission denied", err: rpcError("op", status.Error(codes.PermissionDenied, "no")), want: exitPermission},
+		{name: "rpc unauthenticated", err: rpcError("op", status.Error(codes.Unauthenticated, "who")), want: exitPermission},
+		{name: "dial eacces", err: dialError("/s", syscall.EACCES), want: exitPermission},
+		{name: "dial refused", err: dialError("/s", syscall.ECONNREFUSED), want: exitUnavailable},
 		{name: "plain", err: errors.New("boom"), want: exitFailed},
 	}
 	for _, tt := range tests {
@@ -427,6 +445,9 @@ func TestRPCError(t *testing.T) {
 		{name: "status message", err: status.Error(codes.FailedPrecondition, "already locked by bob"), want: "op: already locked by bob"},
 		{name: "deadline", err: status.Error(codes.DeadlineExceeded, "x"), want: "op: lockerd did not answer in time"},
 		{name: "unavailable", err: status.Error(codes.Unavailable, "refused"), want: "op: cannot reach lockerd: refused"},
+		{name: "permission denied", err: status.Error(codes.PermissionDenied, "held by bob"), want: "op: permission denied: held by bob"},
+		{name: "unauthenticated", err: status.Error(codes.Unauthenticated, "no peer"),
+			want: "op: permission denied: lockerd could not identify you (no peer); connect through /run/locker/lockerd.sock"},
 		{name: "plain error", err: errors.New("boom"), want: "op: boom"},
 	}
 	for _, tt := range tests {
@@ -451,7 +472,7 @@ func TestGetUserEmail(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := getUserEmail(context.Background(), tt.client, "alice")
+			got, err := getUserEmail(context.Background(), tt.client)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("getUserEmail() error = %v, wantErr %t", err, tt.wantErr)
 			}

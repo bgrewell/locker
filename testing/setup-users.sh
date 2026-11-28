@@ -25,6 +25,14 @@ usermod -aG sudo tom
 usermod -aG sudo ben
 usermod -aG admin ben
 
+# Only root and members of the 'locker' group may lock; the tests lock as 'jim'. lockerd sets the group on its
+# socket when it starts, so restart it if it is already running.
+getent group locker >/dev/null || groupadd --system locker
+usermod -aG locker jim
+if systemctl is-active --quiet lockerd; then
+    systemctl restart lockerd
+fi
+
 # Create SSH directory for ben and fetch keys from GitHub.
 BEN_HOME="/home/ben"
 SSH_DIR="${BEN_HOME}/.ssh"

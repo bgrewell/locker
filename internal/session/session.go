@@ -1,9 +1,10 @@
 // Package session reports whether the login session holding a lock has ended or gone idle, using systemd-logind
 // (through loginctl) and the session's terminal.
 //
-// The session ID and TTY are taken from the lockfile, which the CLI fills in today. They are therefore only as
-// trustworthy as the caller that created the lock, and are validated before use: the session ID is passed to
-// loginctl as a separate argument (no shell is involved) and must be alphanumeric, and the TTY must name a device
+// lockerd derives the session of a lock from the cgroup of the process that asked for it (see ForPID) and
+// checks with logind that the session belongs to that process's user. The session ID and TTY are still
+// validated before use, because they are read back from the lockfile: the session ID is passed to loginctl as a
+// separate argument (no shell is involved) and must look like a logind session ID, and the TTY must name a device
 // directly under /dev.
 package session
 
@@ -23,9 +24,11 @@ import (
 	"time"
 
 	"locker/internal/lock"
+	"locker/internal/safeexec"
 )
 
-// DefaultLoginctl is the loginctl binary run by default. It is resolved through PATH.
+// DefaultLoginctl is the loginctl binary run by default. ExecRunner resolves it in the fixed system directories of
+// safeexec.Dirs.
 const DefaultLoginctl = "loginctl"
 
 // DefaultTimeout bounds each loginctl invocation.
@@ -82,6 +85,8 @@ type Info struct {
 	IdleHint bool
 	// IdleSince is when the session became idle according to logind, or the zero time if unknown.
 	IdleSince time.Time
+	// UID is the user ID of the session's owner, or -1 if logind did not report it.
+	UID int
 }
 
 // Checker reports on logind sessions. It implements the controller's SessionChecker interface. The zero value is
@@ -172,12 +177,17 @@ func New(opts ...Option) *Checker {
 	return c
 }
 
-// ExecRunner runs a command directly, without a shell, with a minimal environment (PATH and LC_ALL=C, so error
-// messages are not translated). Once ctx is done, the process is killed and its output pipes are abandoned
+// ExecRunner runs a command directly, without a shell, with a minimal environment (the fixed safeexec.Path and
+// LC_ALL=C, so error messages are not translated). A name without a slash is resolved to an absolute path in
+// safeexec.Dirs, never through the daemon's own PATH. Once ctx is done, the process is killed and its output pipes are abandoned
 // after one second, so a child holding them open cannot block the caller.
 func ExecRunner(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
+	path, err := safeexec.Lookup(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
@@ -207,7 +217,7 @@ func (c *Checker) Query(ctx context.Context, id string) (Info, error) {
 	defer cancel()
 
 	args := []string{"show-session", "--no-pager"}
-	for _, p := range []string{"State", "Active", "Remote", "Type", "TTY", "IdleHint", "IdleSinceHint"} {
+	for _, p := range []string{"State", "Active", "Remote", "Type", "TTY", "IdleHint", "IdleSinceHint", "User"} {
 		args = append(args, "-p", p)
 	}
 	args = append(args, "--", id)
@@ -252,7 +262,7 @@ func (c *Checker) sameBoot(lf lock.LockFile) error {
 
 // parseInfo parses "Key=Value" lines printed by loginctl show-session.
 func parseInfo(out []byte) (Info, error) {
-	var info Info
+	info := Info{UID: -1}
 	seen := map[string]bool{}
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
@@ -281,6 +291,12 @@ func parseInfo(out []byte) (Info, error) {
 			if usec > 0 {
 				info.IdleSince = time.UnixMicro(int64(usec))
 			}
+		case "User":
+			uid, err := strconv.ParseUint(value, 10, 31)
+			if err != nil {
+				return Info{}, fmt.Errorf("parse User %q: %w", value, err)
+			}
+			info.UID = int(uid)
 		}
 	}
 	if !seen["State"] {
