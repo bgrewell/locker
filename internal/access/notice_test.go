@@ -10,8 +10,7 @@ import (
 )
 
 // assertBox checks that every line of a rendered box has the same display
-// width once ANSI styling is removed, and that no control characters other
-// than the styling remain.
+// width and that no control characters remain.
 func assertBox(t *testing.T, rendered string) []string {
 	t.Helper()
 	lines := strings.Split(strings.Trim(rendered, "\n"), "\n")
@@ -19,14 +18,13 @@ func assertBox(t *testing.T, rendered string) []string {
 		t.Fatalf("too few lines in box:\n%s", rendered)
 	}
 	for i, l := range lines {
-		plain := termtext.Sanitize(l, 0)
-		for _, r := range plain {
+		for _, r := range l {
 			if unicode.IsControl(r) {
 				t.Fatalf("line %d contains control character %U: %q", i, r, l)
 			}
 		}
-		if w := termtext.Width(plain); w != BoxWidth {
-			t.Fatalf("line %d has width %d, want %d: %q", i, w, BoxWidth, plain)
+		if w := termtext.Width(l); w != BoxWidth {
+			t.Fatalf("line %d has width %d, want %d: %q", i, w, BoxWidth, l)
 		}
 	}
 	return lines
@@ -111,28 +109,102 @@ func TestRenderDenyNoticeCapsReasonLines(t *testing.T) {
 	}
 }
 
-func TestRenderWarning(t *testing.T) {
+func TestRenderDenyNoticeTimes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	lockedAt := now.Add(-2*time.Hour - 5*time.Minute)
+	unlock := now.Add(42 * time.Minute)
+
 	tests := []struct {
-		name     string
-		lockedBy string
-		contains string
+		name        string
+		data        LockNoticeData
+		contains    []string
+		notContains []string
 	}{
-		{name: "empty", lockedBy: "", contains: "Locked by: \033[1;32m-"},
-		{name: "typical", lockedBy: "alice", contains: "alice"},
-		{name: "exactly at width", lockedBy: strings.Repeat("u", contentWidth-len("Locked by: "))},
-		{name: "over width", lockedBy: strings.Repeat("u", 200), contains: termtext.Ellipsis},
-		{name: "multibyte", lockedBy: "rené 日本語 🔒", contains: "rené 日本語 🔒"},
-		{name: "control characters", lockedBy: "eve\x1b[2J\r\n\x07", contains: "eve"},
+		{name: "locked since with relative time",
+			data:     LockNoticeData{LockedBy: "alice", LockedAt: &lockedAt, Now: now},
+			contains: []string{"Locked since: " + lockedAt.Local().Format(unlockTimeLayout) + " (2h 5m ago)"}},
+		{name: "locked since without clock",
+			data:        LockNoticeData{LockedBy: "alice", LockedAt: &lockedAt},
+			contains:    []string{"Locked since: " + lockedAt.Local().Format(unlockTimeLayout) + " "},
+			notContains: []string{"ago"}},
+		{name: "unlock time with relative time",
+			data:     LockNoticeData{LockedBy: "alice", UnlockTime: &unlock, Now: now},
+			contains: []string{"Unlocks at: " + unlock.Local().Format(unlockTimeLayout) + " (in 42m)"}},
+		{name: "unlock time and logout",
+			data:     LockNoticeData{LockedBy: "alice", UnlockTime: &unlock, UnlockOnExit: true, Now: now},
+			contains: []string{"(in 42m)", "            or when the holder logs out"}},
+		{name: "logout only",
+			data:        LockNoticeData{LockedBy: "alice", UnlockOnExit: true},
+			contains:    []string{"Unlocks: when the holder logs out"},
+			notContains: []string{"Unlocks at"}},
+		{name: "manual only",
+			data:     LockNoticeData{LockedBy: "alice"},
+			contains: []string{"Unlocks: when the holder releases the lock"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := RenderWarning(tt.lockedBy)
-			assertBox(t, got)
-			if strings.Contains(got, "\x1b[2J") || strings.Contains(got, "\x07") || strings.Contains(got, "\r") {
-				t.Fatalf("warning contains injected control sequence: %q", got)
+			for name, got := range map[string]string{
+				"deny":    RenderDenyNotice(tt.data),
+				"warning": RenderWarning(tt.data),
+			} {
+				assertBox(t, got)
+				for _, s := range tt.contains {
+					if !strings.Contains(got, s) {
+						t.Errorf("%s notice does not contain %q:\n%s", name, s, got)
+					}
+				}
+				for _, s := range tt.notContains {
+					if strings.Contains(got, s) {
+						t.Errorf("%s notice contains %q:\n%s", name, s, got)
+					}
+				}
 			}
-			if tt.contains != "" && !strings.Contains(got, tt.contains) {
-				t.Fatalf("warning does not contain %q:\n%s", tt.contains, got)
+		})
+	}
+}
+
+func TestRenderWarning(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	unlock := now.Add(90 * time.Minute)
+
+	tests := []struct {
+		name     string
+		data     LockNoticeData
+		contains []string
+	}{
+		{name: "empty", data: LockNoticeData{}, contains: []string{"Locked by: -", "Reason: -"}},
+		{name: "typical",
+			data: LockNoticeData{LockedBy: "alice", Email: "alice@example.com", Reason: "kernel testing",
+				UnlockTime: &unlock, Now: now},
+			contains: []string{
+				"SYSTEM LOCKED - YOU HAVE ACCESS",
+				"account is allowed to log in while it is locked",
+				"Locked by: alice (alice@example.com)",
+				"Reason: kernel testing",
+				"(in 1h 30m)",
+			}},
+		{name: "exactly at width", data: LockNoticeData{LockedBy: strings.Repeat("u", contentWidth-len("Locked by: "))}},
+		{name: "over width", data: LockNoticeData{LockedBy: strings.Repeat("u", 200)}, contains: []string{termtext.Ellipsis}},
+		{name: "long reason wraps", data: LockNoticeData{LockedBy: "a", Reason: strings.Repeat("word ", 1000)},
+			contains: []string{termtext.Ellipsis}},
+		{name: "multibyte", data: LockNoticeData{LockedBy: "rené 日本語 🔒"}, contains: []string{"rené 日本語 🔒"}},
+		{name: "control characters", data: LockNoticeData{LockedBy: "eve\x1b[2J\r\n\x07", Reason: "\x1b[31mred"},
+			contains: []string{"eve", "Reason: red"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RenderWarning(tt.data)
+			assertBox(t, got)
+			if strings.Contains(got, "\x1b") || strings.Contains(got, "\x07") || strings.Contains(got, "\r") {
+				t.Fatalf("warning contains a control sequence: %q", got)
+			}
+			if strings.Contains(got, "critical operations") {
+				t.Errorf("warning still overstates the restriction:\n%s", got)
+			}
+			for _, s := range tt.contains {
+				if !strings.Contains(got, s) {
+					t.Errorf("warning does not contain %q:\n%s", s, got)
+				}
 			}
 		})
 	}
