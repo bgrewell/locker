@@ -5,7 +5,6 @@ go 1.27.4
 require (
 	github.com/bgrewell/stencil v0.1.0
 	github.com/fsnotify/fsnotify v1.8.0
-	github.com/sirupsen/logrus v1.9.3
 	go.uber.org/fx v1.23.0
 	go.uber.org/zap v1.26.0
 	go.yaml.in/yaml/v3 v3.0.4
