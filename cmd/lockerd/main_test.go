@@ -14,6 +14,7 @@ import (
 	"go.uber.org/fx"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"locker/internal/config"
 	"locker/internal/session"
@@ -210,5 +211,43 @@ func TestNewControllerUsesSessionChecker(t *testing.T) {
 	}
 	if NewController(config.Default(), zap.NewNop(), NewSessionChecker()) == nil {
 		t.Error("NewController() = nil")
+	}
+}
+
+func TestWarnIfPAMMismatch(t *testing.T) {
+	const warning = "LOCKS WILL NOT BE ENFORCED AT LOGIN"
+	moved := config.Default()
+	moved.LockFileLocation = "/srv/locker/locker.lock"
+	loader := func(cfg *config.Configuration, err error) func() (*config.Configuration, error) {
+		return func() (*config.Configuration, error) { return cfg, err }
+	}
+
+	tests := []struct {
+		name     string
+		path     string
+		cfg      *config.Configuration
+		loadPAM  func() (*config.Configuration, error)
+		wantWarn bool
+	}{
+		{name: "default path never warns", path: config.DefaultPath, cfg: moved, loadPAM: loader(config.Default(), nil)},
+		{name: "default path uncleaned", path: "/etc/locker/./config.yaml", cfg: moved, loadPAM: loader(config.Default(), nil)},
+		{name: "same lockfile", path: "/srv/locker.yaml", cfg: config.Default(), loadPAM: loader(config.Default(), nil)},
+		{name: "different lockfile", path: "/srv/locker.yaml", cfg: moved, loadPAM: loader(config.Default(), nil), wantWarn: true},
+		{name: "pam config also moved", path: "/srv/locker.yaml", cfg: moved, loadPAM: loader(moved, nil)},
+		{name: "pam config unloadable uses defaults", path: "/srv/locker.yaml", cfg: moved,
+			loadPAM: loader(nil, errors.New("untrusted")), wantWarn: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			warnIfPAMMismatch(zap.New(core), tt.path, tt.cfg, tt.loadPAM)
+			entries := logs.FilterMessageSnippet(warning).All()
+			if got := len(entries) == 1; got != tt.wantWarn {
+				t.Fatalf("warned = %v, want %v (logs %v)", got, tt.wantWarn, logs.All())
+			}
+			if tt.wantWarn && entries[0].Level != zapcore.WarnLevel {
+				t.Errorf("level = %v, want warn", entries[0].Level)
+			}
+		})
 	}
 }

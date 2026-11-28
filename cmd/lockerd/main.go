@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
@@ -162,6 +163,9 @@ func loadConfig(path string, explicit bool, getenv func(string) string) (*config
 	case explicit && isNotExist(path):
 		log.Warn("configuration file not found; using defaults", zap.String("path", path))
 	}
+	if explicit {
+		warnIfPAMMismatch(log, path, cfg, config.ReadConfiguration)
+	}
 	log.Info("configuration",
 		zap.String("path", path),
 		zap.String("lock_file_location", cfg.LockFileLocation),
@@ -172,6 +176,34 @@ func loadConfig(path string, explicit bool, getenv func(string) string) (*config
 		zap.Strings("bypass_groups", cfg.BypassGroups),
 	)
 	return cfg, log, nil
+}
+
+// warnIfPAMMismatch logs a prominent warning when lockerd was pointed at a configuration file other than
+// config.DefaultPath whose lock_file_location differs from the one in the configuration the PAM module reads
+// (loaded by loadPAM). The PAM module only ever reads config.DefaultPath, so it would not see locks taken by this
+// daemon and logins would not be restricted.
+func warnIfPAMMismatch(log *zap.Logger, path string, cfg *config.Configuration, loadPAM func() (*config.Configuration, error)) {
+	if filepath.Clean(path) == config.DefaultPath {
+		return
+	}
+	pamCfg, err := loadPAM()
+	if pamCfg == nil {
+		pamCfg = config.Default()
+	}
+	if pamCfg.LockFileLocation == cfg.LockFileLocation {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("config", path),
+		zap.String("lock_file_location", cfg.LockFileLocation),
+		zap.String("pam_config", config.DefaultPath),
+		zap.String("pam_lock_file_location", pamCfg.LockFileLocation),
+	}
+	if err != nil {
+		fields = append(fields, zap.NamedError("pam_config_error", err))
+	}
+	log.Warn("LOCKS WILL NOT BE ENFORCED AT LOGIN: the PAM module reads "+config.DefaultPath+
+		" and looks for the lockfile elsewhere, so it will not see locks taken by this daemon", fields...)
 }
 
 // isNotExist reports whether nothing exists at path.
