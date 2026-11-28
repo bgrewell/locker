@@ -8,7 +8,7 @@ package access
 import (
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"os/user"
 	"time"
 
@@ -18,7 +18,7 @@ import (
 
 // DefaultLockFileLocation is the lockfile path used when the configuration
 // cannot be loaded or does not name one.
-const DefaultLockFileLocation = "/var/lock/locker.lock"
+const DefaultLockFileLocation = "/var/lib/locker/locker.lock"
 
 // LockStateUnavailableMessage is shown to users who are denied access because
 // the lock state could not be read. The underlying error is only logged.
@@ -29,7 +29,9 @@ const LockStateUnavailableMessage = "Access to this system is temporarily restri
 type ConfigLoader func() (*config.Configuration, error)
 
 // LockfileReader reads and parses the lockfile at path. It returns an error
-// satisfying os.IsNotExist when there is no lockfile.
+// matching fs.ErrNotExist (errors.Is) when there is no lockfile; every other
+// error, such as a corrupt or untrusted lockfile, means the lock state is
+// unreadable.
 type LockfileReader func(path string) (*lock.LockFile, error)
 
 // GroupChecker reports whether username is a member of group.
@@ -151,9 +153,11 @@ func (c *Checker) configuration() *config.Configuration {
 // When it is locked it applies the access rules and, if access is denied,
 // returns a notice explaining why.
 //
-// Bypass users and groups are evaluated before the lockfile is read, so they
-// are never denied by an unreadable lockfile. For everyone else an unreadable
-// lockfile yields the configured FailOpen result together with
+// Bypass users are checked first and need no lookups. Group membership is
+// only looked up once the lockfile shows an active lock or cannot be read, so
+// logins on an unlocked system never wait on NSS. Bypass users and bypass
+// group members are never denied by an unreadable lockfile; for everyone else
+// it yields the configured FailOpen result together with
 // LockStateUnavailableMessage. A lock whose UnlockTime has passed is treated
 // as unlocked.
 func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
@@ -166,21 +170,23 @@ func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
 
 	cfg := c.configuration()
 
-	if username != "" {
-		if contains(cfg.BypassUsers, username) {
-			return true, ""
-		}
-		if c.inAnyGroup(username, cfg.BypassGroups) {
-			return true, ""
-		}
+	// Bypass users need no lookups, so they are checked before anything
+	// that can fail or block.
+	if username != "" && contains(cfg.BypassUsers, username) {
+		return true, ""
 	}
 
+	// Reads the lockfile before any group lookup so that logins on an
+	// unlocked system never wait on NSS (LDAP, SSSD and the like).
 	lf, err := c.readLockfile(cfg.LockFileLocation)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return true, ""
 		}
 		c.logf("failed to read lockfile %s (fail_open=%t): %v", cfg.LockFileLocation, cfg.FailOpen, err)
+		if username != "" && c.inAnyGroup(username, cfg.BypassGroups) {
+			return true, ""
+		}
 		if cfg.FailOpen {
 			return true, ""
 		}
@@ -194,7 +200,7 @@ func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
 		if lf.User == username || contains(lf.AllowedUsers, username) {
 			return true, ""
 		}
-		if c.inAnyGroup(username, lf.AllowedGroups) {
+		if c.inAnyGroup(username, cfg.BypassGroups) || c.inAnyGroup(username, lf.AllowedGroups) {
 			return true, ""
 		}
 	}
@@ -227,7 +233,7 @@ func (c *Checker) CheckWarning() (warning string) {
 	cfg := c.configuration()
 	lf, err := c.readLockfile(cfg.LockFileLocation)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			c.logf("failed to read lockfile %s: %v", cfg.LockFileLocation, err)
 		}
 		return ""

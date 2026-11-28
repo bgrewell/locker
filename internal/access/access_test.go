@@ -201,6 +201,89 @@ func TestCheckAccessBypassSkipsLockfile(t *testing.T) {
 	}
 }
 
+func TestCheckAccessGroupLookups(t *testing.T) {
+	expired := activeLock()
+	expired.UnlockTime = testNow.Add(-time.Minute)
+
+	tests := []struct {
+		name         string
+		user         string
+		lf           *lock.LockFile
+		lfErr        error
+		wantApproved bool
+		wantLookups  bool
+	}{
+		{name: "no lockfile", user: "eve", lfErr: errNotExist, wantApproved: true},
+		{name: "wrapped not exist", user: "eve", lfErr: fmt.Errorf("read: %w", errNotExist), wantApproved: true},
+		{name: "nil lockfile", user: "eve", wantApproved: true},
+		{name: "expired lock", user: "eve", lf: expired, wantApproved: true},
+		{name: "bypass user with active lock", user: "root", lf: activeLock(), wantApproved: true},
+		{name: "bypass user with corrupt lockfile", user: "root", lfErr: errCorrupt, wantApproved: true},
+		{name: "holder", user: "alice", lf: activeLock(), wantApproved: true},
+		{name: "allowed user", user: "bob", lf: activeLock(), wantApproved: true},
+		{name: "active lock other user", user: "eve", lf: activeLock(), wantLookups: true},
+		{name: "corrupt lockfile other user", user: "eve", lfErr: errCorrupt, wantLookups: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			c := NewChecker(
+				WithConfigLoader(func() (*config.Configuration, error) { return baseConfig(false), nil }),
+				WithLockfileReader(lockfileReturning(tt.lf, tt.lfErr)),
+				WithGroupChecker(func(string, string) (bool, error) {
+					calls++
+					return false, nil
+				}),
+				WithClock(func() time.Time { return testNow }),
+			)
+			approved, _ := c.CheckAccess(tt.user)
+			if approved != tt.wantApproved {
+				t.Fatalf("approved = %t, want %t", approved, tt.wantApproved)
+			}
+			if (calls > 0) != tt.wantLookups {
+				t.Fatalf("group checker called %d times, want lookups %t", calls, tt.wantLookups)
+			}
+		})
+	}
+}
+
+func TestCheckAccessUnreadableErrorKinds(t *testing.T) {
+	// Mirrors the hardened lock.ReadLockfile, which wraps decode and safety
+	// failures in sentinel errors but leaves not-exist errors unwrapped.
+	errCorruptSentinel := errors.New("corrupt lockfile")
+	errUntrusted := fmt.Errorf("untrusted lockfile: %w", errCorruptSentinel)
+
+	tests := []struct {
+		name         string
+		err          error
+		user         string
+		failOpen     bool
+		wantApproved bool
+	}{
+		{name: "corrupt denies", err: fmt.Errorf("%w: unexpected EOF", errCorruptSentinel), user: "eve"},
+		{name: "untrusted denies", err: errUntrusted, user: "eve"},
+		{name: "untrusted fail open", err: errUntrusted, user: "eve", failOpen: true, wantApproved: true},
+		{name: "untrusted bypass user", err: errUntrusted, user: "root", wantApproved: true},
+		{name: "untrusted bypass group", err: errUntrusted, user: "carol", wantApproved: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewChecker(
+				WithConfigLoader(func() (*config.Configuration, error) { return baseConfig(tt.failOpen), nil }),
+				WithLockfileReader(lockfileReturning(nil, tt.err)),
+				WithGroupChecker(groups{"admin": {"carol"}}.checker),
+			)
+			approved, reason := c.CheckAccess(tt.user)
+			if approved != tt.wantApproved {
+				t.Fatalf("approved = %t, want %t", approved, tt.wantApproved)
+			}
+			if !approved && reason != LockStateUnavailableMessage {
+				t.Fatalf("reason = %q", reason)
+			}
+		})
+	}
+}
+
 func TestCheckAccessDefaultsLockfileLocation(t *testing.T) {
 	var got string
 	c := NewChecker(
@@ -308,6 +391,7 @@ func TestCheckWarning(t *testing.T) {
 		wantLog string
 	}{
 		{name: "no lockfile", err: errNotExist},
+		{name: "wrapped no lockfile", err: fmt.Errorf("read: %w", errNotExist)},
 		{name: "nil lockfile"},
 		{name: "corrupt lockfile", err: errCorrupt, wantLog: "unexpected EOF"},
 		{name: "expired lock", lf: expired},
