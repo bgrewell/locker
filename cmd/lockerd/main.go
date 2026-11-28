@@ -1,21 +1,42 @@
+// Command lockerd is the locker daemon. It holds the lock state, serves the gRPC API used by the locker CLI and
+// releases locks when their unlock conditions are met.
+//
+// Usage:
+//
+//	lockerd [--config PATH]
+//
+// The configuration is read from --config, else from the LOCKER_CONFIG environment variable, else from
+// /etc/locker/config.yaml. Only lockerd honours these overrides; the PAM module always reads the fixed path.
 package main
 
 import (
 	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+
 	locker "locker/api/go"
 	"locker/internal/config"
+	"locker/internal/session"
 	"locker/pkg/controller"
 	"locker/pkg/server"
-	"net"
 )
 
+// configEnv names the environment variable that overrides the configuration path when --config is not given.
+const configEnv = "LOCKER_CONFIG"
+
 // NewGRPCServer creates a gRPC server, registers the LockerService, and sets up lifecycle hooks.
-func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, svc locker.LockerServiceServer) *grpc.Server {
+func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, svc locker.LockerServiceServer) (*grpc.Server, error) {
 	server := grpc.NewServer()
 	// Register your service implementation with the gRPC server.
 	locker.RegisterLockerServiceServer(server, svc)
@@ -23,7 +44,7 @@ func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, 
 	// Open a TCP listener on the address specified in your configuration.
 	lis, err := net.Listen("tcp", cfg.GRPCAddress)
 	if err != nil {
-		log.Fatal("failed to listen", zap.Error(err))
+		return nil, fmt.Errorf("listen on %s: %w", cfg.GRPCAddress, err)
 	}
 
 	// Add lifecycle hooks to start and stop the gRPC server.
@@ -43,7 +64,7 @@ func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, 
 			return nil
 		},
 	})
-	return server
+	return server, nil
 }
 
 // RegisterControllerLifecycle starts the lock controller (restoring any lock left on disk) when the application
@@ -59,35 +80,144 @@ func RegisterControllerLifecycle(lc fx.Lifecycle, ctrl controller.LockController
 	})
 }
 
-// NewLogger returns a new instance of the zap.Logger
-func NewLogger() (*zap.Logger, error) {
-	zapCFG := zap.NewDevelopmentConfig()
-	zapCFG.EncoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
-	zapCFG.DisableStacktrace = true
-	return zapCFG.Build()
+// NewSessionChecker returns the logind-based session checker used for the unlock-on-exit and unlock-on-idle
+// conditions.
+func NewSessionChecker() controller.SessionChecker {
+	return session.New()
 }
 
-// LoadConfig returns the current configuration
-func LoadConfig() (*config.Configuration, error) {
-	return config.ReadConfiguration()
+// NewController returns the lock controller, wired to the session checker.
+func NewController(cfg *config.Configuration, log *zap.Logger, sc controller.SessionChecker) controller.LockController {
+	return controller.NewLockController(cfg, log, controller.WithSessionChecker(sc))
+}
+
+// resolveConfigPath returns the configuration path selected by the --config flag in args, else by the
+// LOCKER_CONFIG variable read through getenv, else config.DefaultPath. explicit reports whether an override was
+// used. It returns flag.ErrHelp when args ask for help.
+func resolveConfigPath(args []string, getenv func(string) string, usage io.Writer) (path string, explicit bool, err error) {
+	fset := flag.NewFlagSet("lockerd", flag.ContinueOnError)
+	fset.SetOutput(usage)
+	flagPath := fset.String("config", "", "path of the configuration file (overrides $"+configEnv+"; default "+config.DefaultPath+")")
+	if err := fset.Parse(args); err != nil {
+		return "", false, err
+	}
+	if fset.NArg() > 0 {
+		return "", false, fmt.Errorf("unexpected arguments: %q", fset.Args())
+	}
+	switch {
+	case *flagPath != "":
+		return *flagPath, true, nil
+	case getenv(configEnv) != "":
+		return getenv(configEnv), true, nil
+	default:
+		return config.DefaultPath, false, nil
+	}
+}
+
+// loggerConfig returns the zap configuration for level: production settings with a colourless console encoder,
+// no sampling (every lock and unlock line is kept) and no stack traces. When getenv reports JOURNAL_STREAM, set by
+// systemd when output goes to the journal, timestamps are omitted because journald adds its own; otherwise they
+// are ISO 8601. An unknown level is an error.
+func loggerConfig(level string, getenv func(string) string) (zap.Config, error) {
+	lvl, err := zapcore.ParseLevel(level)
+	if err != nil {
+		return zap.Config{}, err
+	}
+	zc := zap.NewProductionConfig()
+	zc.Level = zap.NewAtomicLevelAt(lvl)
+	zc.Encoding = "console"
+	zc.Sampling = nil
+	zc.DisableStacktrace = true
+	zc.EncoderConfig.EncodeLevel = zapcore.CapitalLevelEncoder
+	zc.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+	if getenv("JOURNAL_STREAM") != "" {
+		zc.EncoderConfig.TimeKey = ""
+	}
+	zc.OutputPaths = []string{"stderr"}
+	zc.ErrorOutputPaths = []string{"stderr"}
+	return zc, nil
+}
+
+// NewLogger returns the daemon logger at the given level. See loggerConfig.
+func NewLogger(level string, getenv func(string) string) (*zap.Logger, error) {
+	zc, err := loggerConfig(level, getenv)
+	if err != nil {
+		return nil, err
+	}
+	return zc.Build()
+}
+
+// loadConfig loads the configuration at path and logs the outcome. Load errors are logged and the secure defaults
+// are used, so a broken file never stops the daemon from enforcing locks.
+func loadConfig(path string, explicit bool, getenv func(string) string) (*config.Configuration, *zap.Logger, error) {
+	cfg, loadErr := config.Load(path)
+	log, err := NewLogger(cfg.LogLevel, getenv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create logger: %w", err)
+	}
+
+	switch {
+	case loadErr != nil:
+		log.Error("failed to load configuration; using secure defaults", zap.String("path", path), zap.Error(loadErr))
+	case explicit && isNotExist(path):
+		log.Warn("configuration file not found; using defaults", zap.String("path", path))
+	}
+	log.Info("configuration",
+		zap.String("path", path),
+		zap.String("lock_file_location", cfg.LockFileLocation),
+		zap.String("log_level", cfg.LogLevel),
+		zap.Bool("fail_open", cfg.FailOpen),
+		zap.String("grpc_address", cfg.GRPCAddress),
+		zap.Strings("bypass_users", cfg.BypassUsers),
+		zap.Strings("bypass_groups", cfg.BypassGroups),
+	)
+	return cfg, log, nil
+}
+
+// isNotExist reports whether nothing exists at path.
+func isNotExist(path string) bool {
+	_, err := os.Lstat(path)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 func main() {
+	path, explicit, err := resolveConfigPath(os.Args[1:], os.Getenv, os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprintln(os.Stderr, "lockerd:", err)
+		os.Exit(2)
+	}
+	cfg, log, err := loadConfig(path, explicit, os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "lockerd:", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = log.Sync() // Syncing stderr fails on some terminals; there is nowhere left to report it.
+	}()
 
-	fx.New(
+	fx.New(appOptions(cfg, log)).Run()
+}
+
+// appOptions returns the fx options that assemble the daemon from cfg and log.
+func appOptions(cfg *config.Configuration, log *zap.Logger) fx.Option {
+	return fx.Options(
 		fx.WithLogger(func(log *zap.Logger) fxevent.Logger {
-			return &fxevent.ZapLogger{Logger: log}
+			l := &fxevent.ZapLogger{Logger: log}
+			l.UseLogLevel(zapcore.DebugLevel)
+			return l
 		}),
+		fx.Supply(cfg, log),
 		fx.Provide(
-			NewLogger,
-			LoadConfig,
-			controller.NewLockController,
+			NewSessionChecker,
+			NewController,
 			server.NewLockerServiceServer,
 			NewGRPCServer,
 		),
 		// The controller hook is registered first so it starts before, and stops after, the gRPC server.
 		fx.Invoke(RegisterControllerLifecycle),
 		fx.Invoke(func(s *grpc.Server) {}),
-	).Run()
-
+	)
 }
