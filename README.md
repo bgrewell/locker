@@ -20,12 +20,13 @@ Please note that Locker is not intended to replace or enhance any native securit
    - [Locker PAM Module](#locker-pam-module)  
    - [Locker Service](#locker-service)  
    - [Locker CLI (detailed)](#locker-cli-detailed)  
-5. [How It Works](#how-it-works)  
-6. [Development](#development)  
+5. [Configuration](#configuration)  
+6. [How It Works](#how-it-works)  
+7. [Development](#development)  
    - [Building From Source](#building-from-source)  
    - [Compile API](#compile-api)  
    - [Testing](#testing)  
-7. [License](#license)
+8. [License](#license)
 
 ---
 
@@ -175,6 +176,14 @@ A background service (`lockerd`) runs in the background and handles:
 - **idle-unlock**: Unlocks the system after a configured period of inactivity.  
 - **manual-control**: Coordinates lock/unlock requests from the CLI.
 
+Session state comes from systemd-logind (`loginctl show-session`):
+
+- A session has **ended** when logind no longer knows it or it is in the `closing` state. Processes left running after logout do not keep it alive.
+- **Idle time** is measured from the most recent activity seen by either logind's idle hint or the session's terminal (the access and modification times of `/dev/pts/N`, as `w` reports them). SSH sessions often have no idle hint, so typing or output on the terminal counts as activity. Graphical sessions rely on logind's idle hint alone.
+- If a session cannot be checked (for example, logind is unavailable), the error is logged and the lock is **kept**.
+
+lockerd logs to stderr (the journal under systemd) at the configured `log_level`, with one line per lock, unlock and automatic unlock naming the holder and the cause.
+
 ### Locker CLI (detailed)
 
 The `locker` (or `lock` and `unlock`) commands allow users to:
@@ -184,6 +193,25 @@ The `locker` (or `lock` and `unlock`) commands allow users to:
 - **Status**: Check if a lock file exists and retrieve its details.
 
 When another user attempts to log in under a locked system, the PAM module checks whether they’re allowed. If they are not in the allowed list or an admin, login is denied.
+
+---
+
+## Configuration
+
+lockerd and the PAM module read `/etc/locker/config.yaml`. lockerd also accepts `--config PATH` or the `LOCKER_CONFIG` environment variable (the flag wins). The PAM module always reads the fixed path and ignores the environment, which a login can influence.
+
+The file must be a regular file (not a symlink) owned by root, not writable by group or others, at most 64 KiB, in a directory owned by root that is not writable by group or others. If it is missing, the defaults below apply. If it is unreadable, untrusted, malformed, holds an unknown key or holds an invalid value, the defaults below apply **and** the problem is logged (lockerd to its log, the PAM module to syslog). Keys left out of the file keep their defaults.
+
+| Key | Default | Description |
+|---|---|---|
+| `lock_file_location` | `/var/lib/locker/locker.lock` | Absolute path of the lockfile. `/var/lib` survives reboots, so a lock does too (unlike `/var/lock`, which is a tmpfs on most distributions). |
+| `log_level` | `info` | lockerd log level: `debug`, `info`, `warn` or `error`. |
+| `fail_open` | `false` | When the lockfile exists but cannot be read or is untrusted: `false` keeps the system locked for everyone except bypass users and groups; `true` lets everyone in. |
+| `grpc_address` | `localhost:5128` | Address lockerd listens on and the CLI connects to. |
+| `bypass_users` | `[root]` | Users who may always log in. |
+| `bypass_groups` | `[sudo, admin, wheel]` | Groups whose members may always log in. Groups that do not exist on the system are ignored, so the default covers Debian/Ubuntu (`sudo`, `admin`) and RHEL-family (`wheel`) systems. |
+
+The shipped [`config/config.yaml`](config/config.yaml) sets exactly these defaults.
 
 ---
 
