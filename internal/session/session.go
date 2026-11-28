@@ -1,9 +1,10 @@
 // Package session reports whether the login session holding a lock has ended or gone idle, using systemd-logind
 // (through loginctl) and the session's terminal.
 //
-// The session ID and TTY are taken from the lockfile, which the CLI fills in today. They are therefore only as
-// trustworthy as the caller that created the lock, and are validated before use: the session ID is passed to
-// loginctl as a separate argument (no shell is involved) and must be alphanumeric, and the TTY must name a device
+// lockerd derives the session of a lock from the cgroup of the process that asked for it (see ForPID) and
+// checks with logind that the session belongs to that process's user. The session ID and TTY are still
+// validated before use, because they are read back from the lockfile: the session ID is passed to loginctl as a
+// separate argument (no shell is involved) and must look like a logind session ID, and the TTY must name a device
 // directly under /dev.
 package session
 
@@ -82,6 +83,8 @@ type Info struct {
 	IdleHint bool
 	// IdleSince is when the session became idle according to logind, or the zero time if unknown.
 	IdleSince time.Time
+	// UID is the user ID of the session's owner, or -1 if logind did not report it.
+	UID int
 }
 
 // Checker reports on logind sessions. It implements the controller's SessionChecker interface. The zero value is
@@ -207,7 +210,7 @@ func (c *Checker) Query(ctx context.Context, id string) (Info, error) {
 	defer cancel()
 
 	args := []string{"show-session", "--no-pager"}
-	for _, p := range []string{"State", "Active", "Remote", "Type", "TTY", "IdleHint", "IdleSinceHint"} {
+	for _, p := range []string{"State", "Active", "Remote", "Type", "TTY", "IdleHint", "IdleSinceHint", "User"} {
 		args = append(args, "-p", p)
 	}
 	args = append(args, "--", id)
@@ -252,7 +255,7 @@ func (c *Checker) sameBoot(lf lock.LockFile) error {
 
 // parseInfo parses "Key=Value" lines printed by loginctl show-session.
 func parseInfo(out []byte) (Info, error) {
-	var info Info
+	info := Info{UID: -1}
 	seen := map[string]bool{}
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
@@ -281,6 +284,12 @@ func parseInfo(out []byte) (Info, error) {
 			if usec > 0 {
 				info.IdleSince = time.UnixMicro(int64(usec))
 			}
+		case "User":
+			uid, err := strconv.ParseUint(value, 10, 31)
+			if err != nil {
+				return Info{}, fmt.Errorf("parse User %q: %w", value, err)
+			}
+			info.UID = int(uid)
 		}
 	}
 	if !seen["State"] {
