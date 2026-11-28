@@ -70,51 +70,70 @@ If you prefer to install from source, jump to the [Development](#development) se
 
 Once installed, you can control the system lock using the following commands:
 
-    locker lock
+    locker lock [flags]
     locker unlock
-    locker status
+    locker status [--json]
 
-Or use the shortcut scripts:
+Or use the shortcut scripts, which pass their arguments on to `locker lock` and `locker unlock`:
 
-    lock
+    lock [flags]
     unlock
 
 ### Locker CLI
 
-The `locker` CLI includes subcommands and options:
+Flags go after the command (`locker lock -t 1h`, not `locker -t 1h lock`).
 
-```bash
-Usage:
-  locker [OPTIONS] <action> 
+```text
+Commands:
+  lock     Lock the system so that only you and the users you allow can log in
+  unlock   Release your lock
+  status   Show whether the system is locked, by whom and until when
 
-Actions:
-  lock      Lock the system exclusively for the current user.
-  unlock    Unlock the system.
-  status    Check whether the system is locked or unlocked.
+Lock flags:
+  -r, --reason <text>            Reason for the lock, shown to users who are refused
+  -m, --email <address>          Contact email shown to users who are refused (looked up if not given)
+  -u, --users-allowed <list>     Users allowed to log in while locked (comma-separated or repeated)
+  -g, --groups-allowed <list>    Groups whose members may log in while locked (comma-separated or repeated)
+  -t, --time-unlock <duration>   Unlock automatically after this duration, e.g. 45m, 2h or 1h30m
+      --until <time>             Unlock automatically at HH:MM (next occurrence) or an RFC 3339 time;
+                                 cannot be combined with --time-unlock
+  -i, --idle-time-unlock <dur>   Unlock automatically after this much idle time, e.g. 30m
+  -a, --auto-unlock              Unlock when you log out (default: true); disable with --no-auto-unlock
 
-Options:
-  -a, --auto-unlock             Automatically unlock when your session ends (default: true)
-  -t, --time-unlock <duration>  Automatically unlock after <duration> (e.g., "15m", "2h")
-  -i, --idle-time-unlock <dur>  Automatically unlock after <duration> of inactivity
-  -u, --users-allowed <list>    Comma-separated list of users allowed during lock
-  -g, --groups-allowed <list>   Comma-separated list of groups allowed during lock
-  -r, --reason <text>           Reason for locking the system
-  -m, --email <address>         Email address displayed to users (optional)
-      --enable                  Enable system locking (TBD future use)
-      --disable                 Disable system locking (TBD future use)
-  -d, --debug                   Enable debug output
-  -h, --help                    Show this help message
+Status flags:
+      --json                     Print the status as JSON
+
+Global flags:
+  -v, --verbose                  Print diagnostic notes to stderr
+  -h, --help                     Show help for locker or for a command
+  -V, --version                  Show version information
 ```
+
+Durations must be positive Go durations such as `90m` or `1h30m`; anything else is rejected.
+
+Exit codes:
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success; for `status`, the system is not locked |
+| 1 | `status` only: the system is locked |
+| 2 | Usage error, such as an unknown command or an invalid flag value |
+| 3 | The request failed, for example because the system is already locked |
+| 4 | `lockerd` could not be reached |
 
 ### Lock/Unlock Examples
 
-- **Lock the system** with auto-unlock on session exit:
+- **Lock the system** until you log out:
 
       locker lock
 
-- **Lock the system** until a specified time has passed:
+- **Lock the system** for two hours, with a reason shown to anyone who is refused:
 
-      locker lock --time-unlock 1h --reason "Running critical experiments"
+      locker lock --time-unlock 2h --reason "Running critical experiments"
+
+- **Lock until a wall-clock time** and let `tom` and members of `devs` log in, without unlocking on logout:
+
+      locker lock --until 17:30 -u tom -g devs --no-auto-unlock
 
 - **Unlock the system** explicitly:
 
@@ -124,7 +143,13 @@ Options:
 
       locker status
 
-> **TIP**: You can also use the shortcut commands `lock` and `unlock` (both invoke `locker lock`/`locker unlock`).
+      locker status --json | jq -r .state
+
+- **Use the exit code in a script**:
+
+      if locker status >/dev/null; then echo "free"; else echo "locked or unknown"; fi
+
+> **TIP**: You can also use the shortcut commands `lock` and `unlock`, for example `lock -t 1h -r "kernel testing"`.
 
 ---
 
