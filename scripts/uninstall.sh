@@ -210,6 +210,14 @@ stop_service() {
     fi
 }
 
+# remove_tree deletes the directory tree at path. ROOT is empty when
+# uninstalling from the real system, so the empty-value guard belongs on the
+# joined path, never on ROOT itself.
+remove_tree() {
+    local path="$1"
+    rm -rf -- "${path:?}"
+}
+
 # is_our_wrapper reports whether path is a shortcut created by install.sh.
 is_our_wrapper() {
     [ -f "$1" ] && [ ! -L "$1" ] && grep -q "exec ${BIN_DIR}/locker " "$1"
@@ -229,7 +237,7 @@ remove_files() {
         fi
     done
     if [ -d "${ROOT}${OPT_DIR}" ]; then
-        rm -rf "${ROOT:?}${OPT_DIR}"
+        remove_tree "${ROOT}${OPT_DIR}"
         info "Removed ${OPT_DIR}"
     fi
     refs="$(find_other_references)"
@@ -254,7 +262,8 @@ purge() {
         info "Kept ${CONFIG_DIR} and ${STATE_DIR} (use --purge to remove them)"
         return 0
     fi
-    rm -rf "${ROOT:?}${CONFIG_DIR}" "${ROOT:?}${STATE_DIR}"
+    remove_tree "${ROOT}${CONFIG_DIR}"
+    remove_tree "${ROOT}${STATE_DIR}"
     info "Removed ${CONFIG_DIR} and ${STATE_DIR}"
 }
 
