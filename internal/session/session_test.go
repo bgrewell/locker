@@ -409,14 +409,15 @@ func TestBootID(t *testing.T) {
 	bootErr := errors.New("boot id unavailable")
 
 	tests := []struct {
-		name        string
-		lfBoot      string
-		source      func() (string, error)
-		wantEnded   bool
-		wantEndErr  bool
-		wantIdleErr error
-		wantIdleAny bool
-		wantRun     bool
+		name          string
+		lfBoot        string
+		source        func() (string, error)
+		wantEnded     bool
+		wantEndErr    bool
+		wantIdleErr   error
+		wantIdleAny   bool
+		wantIdleEpoch bool
+		wantRun       bool
 	}{
 		{name: "legacy lockfile without boot id", lfBoot: "",
 			source:  func() (string, error) { return "", bootErr },
@@ -426,7 +427,7 @@ func TestBootID(t *testing.T) {
 			wantRun: true},
 		{name: "earlier boot", lfBoot: earlier,
 			source:    func() (string, error) { return current, nil },
-			wantEnded: true, wantIdleErr: ErrSessionNotFound},
+			wantEnded: true, wantIdleEpoch: true},
 		{name: "boot id unreadable", lfBoot: current,
 			source:     func() (string, error) { return "", bootErr },
 			wantEndErr: true, wantIdleErr: bootErr},
@@ -446,7 +447,10 @@ func TestBootID(t *testing.T) {
 				t.Errorf("SessionEnded() = %v, want %v", ended, tt.wantEnded)
 			}
 
-			_, err = c.IdleSince(context.Background(), lf)
+			since, err := c.IdleSince(context.Background(), lf)
+			if tt.wantIdleEpoch && (err != nil || !since.Equal(time.Unix(0, 0))) {
+				t.Errorf("IdleSince() = %v, %v, want the Unix epoch and nil", since, err)
+			}
 			switch {
 			case tt.wantIdleErr != nil:
 				if !errors.Is(err, tt.wantIdleErr) {

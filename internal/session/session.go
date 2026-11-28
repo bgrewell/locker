@@ -38,6 +38,9 @@ const DefaultDevDir = "/dev"
 // recorded during an earlier boot.
 var ErrSessionNotFound = errors.New("session not found")
 
+// errOtherBoot marks a session recorded during an earlier boot.
+var errOtherBoot = errors.New("session recorded during an earlier boot")
+
 // ErrInvalidSession is returned (wrapped) when the lockfile has no session ID or one that is not a numeric logind
 // session ID.
 var ErrInvalidSession = errors.New("invalid session id")
@@ -241,8 +244,8 @@ func (c *Checker) sameBoot(lf lock.LockFile) error {
 		return err
 	}
 	if cur != lf.BootID {
-		return fmt.Errorf("%w: session %s was recorded during boot %s, current boot is %s",
-			ErrSessionNotFound, lf.Session, lf.BootID, cur)
+		return fmt.Errorf("%w: %w: session %s was recorded during boot %s, current boot is %s",
+			ErrSessionNotFound, errOtherBoot, lf.Session, lf.BootID, cur)
 	}
 	return nil
 }
@@ -319,11 +322,15 @@ func (c *Checker) SessionEnded(ctx context.Context, lf lock.LockFile) (bool, err
 //     one in the lockfile.
 //
 // A text session without a TTY is idle only if logind says so with a timestamp; otherwise it is reported as
-// active. Any failure, including a
-// session logind no longer knows or one recorded during an earlier boot (ErrSessionNotFound), is returned as an
-// error and the controller keeps the lock.
+// active. A session recorded during an earlier boot is reported idle since the Unix epoch, so an idle-only lock
+// taken before a reboot is released. Any failure, including a session logind no longer knows
+// (ErrSessionNotFound), is returned as an error and the controller keeps the lock.
 func (c *Checker) IdleSince(ctx context.Context, lf lock.LockFile) (time.Time, error) {
 	if err := c.sameBoot(lf); err != nil {
+		if errors.Is(err, errOtherBoot) {
+			// A session from an earlier boot has had no activity since this boot began.
+			return time.Unix(0, 0), nil
+		}
 		return time.Time{}, err
 	}
 	info, err := c.Query(ctx, lf.Session)
