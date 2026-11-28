@@ -32,15 +32,15 @@ const (
 //
 // The gRPC service definition for the locker framework.
 type LockerServiceClient interface {
-	// Request a lock with the specified parameters.
+	// Request a lock with the specified parameters. Only root and members of the locker group may lock.
 	Lock(ctx context.Context, in *LockRequest, opts ...grpc.CallOption) (*LockResponse, error)
-	// Unlock the system; no parameters.
+	// Unlock the system; no parameters. Only the lock holder and root may unlock.
 	Unlock(ctx context.Context, in *UnlockRequest, opts ...grpc.CallOption) (*UnlockResponse, error)
 	// Return the current status of the lock.
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
 	// Check whether a given username is authorized.
 	Authorize(ctx context.Context, in *AuthorizeRequest, opts ...grpc.CallOption) (*AuthorizeResponse, error)
-	// Get the email address associated with a given username.
+	// Get the email address associated with a given username, or with the caller if none is given.
 	Email(ctx context.Context, in *EmailRequest, opts ...grpc.CallOption) (*EmailResponse, error)
 }
 
@@ -108,15 +108,15 @@ func (c *lockerServiceClient) Email(ctx context.Context, in *EmailRequest, opts 
 //
 // The gRPC service definition for the locker framework.
 type LockerServiceServer interface {
-	// Request a lock with the specified parameters.
+	// Request a lock with the specified parameters. Only root and members of the locker group may lock.
 	Lock(context.Context, *LockRequest) (*LockResponse, error)
-	// Unlock the system; no parameters.
+	// Unlock the system; no parameters. Only the lock holder and root may unlock.
 	Unlock(context.Context, *UnlockRequest) (*UnlockResponse, error)
 	// Return the current status of the lock.
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
 	// Check whether a given username is authorized.
 	Authorize(context.Context, *AuthorizeRequest) (*AuthorizeResponse, error)
-	// Get the email address associated with a given username.
+	// Get the email address associated with a given username, or with the caller if none is given.
 	Email(context.Context, *EmailRequest) (*EmailResponse, error)
 	mustEmbedUnimplementedLockerServiceServer()
 }

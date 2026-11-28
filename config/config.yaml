@@ -15,8 +15,10 @@ log_level: "info"
 # locked for everyone except bypass users and groups; true lets everyone in.
 fail_open: false
 
-# Address lockerd listens on and the locker CLI connects to.
-grpc_address: "localhost:5128"
+# Absolute path of the unix socket lockerd listens on. lockerd makes it owned by root and the locker group with
+# mode 0660, so only root and members of the locker group can use the locker CLI. The CLI always connects to
+# /run/locker/lockerd.sock. This key replaces grpc_address, which is no longer accepted.
+socket_path: "/run/locker/lockerd.sock"
 
 # Users who may always log in, even when the system is locked. root is always allowed in addition to this list,
 # even if the list is empty or null, so this setting can never lock root out.

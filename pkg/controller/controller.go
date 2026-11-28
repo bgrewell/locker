@@ -43,6 +43,11 @@ type LockController interface {
 	Lock(lf *lock.LockFile) error
 	// Unlock releases the current lock. It returns ErrNotLocked if no lock is held.
 	Unlock() error
+	// UnlockIf releases the current lock if check, called with a copy of the current lockfile while the lock
+	// state is held, returns nil; otherwise it returns check's error and keeps the lock. check receives nil when
+	// the system is held by an unreadable lockfile. A nil check always allows the unlock. It returns ErrNotLocked
+	// if no lock is held.
+	UnlockIf(check UnlockCheck) error
 	// Status returns the current lock status and a copy of the current lockfile, if any.
 	Status() (status lock.LockStatus, lf *lock.LockFile, err error)
 	// Authorize checks whether the caller may change the lock.
@@ -214,14 +219,33 @@ func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
 	return nil
 }
 
+// UnlockCheck decides whether the lock held by holder may be released. holder is a copy of the current lockfile,
+// or nil when the system is held by an unreadable lockfile.
+type UnlockCheck func(holder *lock.LockFile) error
+
 // Unlock removes the lockfile from disk and stops the processing loop. An unreadable lockfile is moved aside to
 // "<path>.corrupt-<timestamp>" instead of being deleted.
 func (lc *StandardLockController) Unlock() error {
+	return lc.UnlockIf(nil)
+}
+
+// UnlockIf is Unlock guarded by check, which runs while the lock state is held so that the lock it approves is
+// the lock that is released.
+func (lc *StandardLockController) UnlockIf(check UnlockCheck) error {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 
 	if !lc.lockedLocked() {
 		return ErrNotLocked
+	}
+	if check != nil {
+		var cur *lock.LockFile
+		if lc.lockfile != nil {
+			cur = cloneLockfile(lc.lockfile)
+		}
+		if err := check(cur); err != nil {
+			return err
+		}
 	}
 	holder := lc.holderLocked()
 	if err := lc.unlockLocked(); err != nil {

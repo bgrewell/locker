@@ -7,15 +7,17 @@ option go_package = "github.com/bgrewell/locker/api;locker";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
-// Request message for the Lock method.
+// Request message for the Lock method. lockerd identifies the caller from the unix socket's peer credentials
+// (SO_PEERCRED): the lock holder is the caller's user, and the session and terminal are those of the caller's
+// process. The user, uid, tty and session_id fields are kept for wire compatibility only.
 message LockRequest {
-  // The user initiating the lock.
+  // Deprecated: ignored by lockerd, which records the caller's user from the peer credentials.
   string user = 1;
-  // The user's id
+  // Deprecated: ignored by lockerd, which records the caller's uid from the peer credentials.
   int32 uid = 2;
-  // The tty (terminal) identifier.
+  // Deprecated: ignored by lockerd, which asks logind for the terminal of the caller's session.
   string tty = 3;
-  // The session identifier.
+  // Deprecated: ignored by lockerd, which derives the session from the caller's process.
   string session_id = 4;
   // List of allowed users.
   repeated string allowed_users = 5;
@@ -98,6 +100,7 @@ message AuthorizeResponse {
 
 // Request email address associated with the user.
 message EmailRequest {
+  // The user to look up; empty means the caller. Only root may look up another user.
   string username = 1;
 }
 
@@ -109,14 +112,14 @@ message EmailResponse {
 
 // The gRPC service definition for the locker framework.
 service LockerService {
-  // Request a lock with the specified parameters.
+  // Request a lock with the specified parameters. Only root and members of the locker group may lock.
   rpc Lock(LockRequest) returns (LockResponse);
-  // Unlock the system; no parameters.
+  // Unlock the system; no parameters. Only the lock holder and root may unlock.
   rpc Unlock(UnlockRequest) returns (UnlockResponse);
   // Return the current status of the lock.
   rpc Status(StatusRequest) returns (StatusResponse);
   // Check whether a given username is authorized.
   rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
-  // Get the email address associated with a given username.
+  // Get the email address associated with a given username, or with the caller if none is given.
   rpc Email(EmailRequest) returns (EmailResponse);
 }

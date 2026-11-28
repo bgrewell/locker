@@ -1,6 +1,10 @@
 // Command lockerd is the locker daemon. It holds the lock state, serves the gRPC API used by the locker CLI and
 // releases locks when their unlock conditions are met.
 //
+// The API is served only on a unix socket (socket_path, by default /run/locker/lockerd.sock) owned by root and the
+// locker group with mode 0660, and every RPC is authenticated by the caller's kernel-reported credentials
+// (SO_PEERCRED). If the locker group does not exist the socket is restricted to root.
+//
 // Usage:
 //
 //	lockerd [--config PATH]
@@ -19,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
@@ -28,7 +33,10 @@ import (
 
 	locker "locker/api/go"
 	"locker/internal/config"
+	"locker/internal/nss"
+	"locker/internal/peercred"
 	"locker/internal/session"
+	"locker/internal/unixsock"
 	"locker/pkg/controller"
 	"locker/pkg/server"
 )
@@ -36,24 +44,63 @@ import (
 // configEnv names the environment variable that overrides the configuration path when --config is not given.
 const configEnv = "LOCKER_CONFIG"
 
-// NewGRPCServer creates a gRPC server, registers the LockerService, and sets up lifecycle hooks.
-func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, svc locker.LockerServiceServer) (*grpc.Server, error) {
-	server := grpc.NewServer()
-	// Register your service implementation with the gRPC server.
-	locker.RegisterLockerServiceServer(server, svc)
+// groupLookupTimeout bounds the lookup of the locker group when the socket is created.
+const groupLookupTimeout = 10 * time.Second
 
-	// Open a TCP listener on the address specified in your configuration.
-	lis, err := net.Listen("tcp", cfg.GRPCAddress)
-	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", cfg.GRPCAddress, err)
+// GroupIDFunc returns the ID of the named group, or an error wrapping nss.ErrNotFound if there is no such group.
+type GroupIDFunc func(ctx context.Context, name string) (uint32, error)
+
+// listenSocket creates the API socket at path. It is owned by the group named group (looked up with groupID) and
+// has mode 0660, so root and members of that group can connect. If the group does not exist, or cannot be looked
+// up, a prominent warning is logged and the socket falls back to mode 0600, so only root can connect; lockerd still
+// starts so that existing locks keep being enforced.
+func listenSocket(path, group string, groupID GroupIDFunc, log *zap.Logger) (net.Listener, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), groupLookupTimeout)
+	defer cancel()
+
+	var opts []unixsock.Option
+	mode := unixsock.DefaultMode
+	gid, err := groupID(ctx, group)
+	switch {
+	case err == nil:
+		opts = append(opts, unixsock.WithGroup(int(gid)))
+		mode = unixsock.GroupMode
+	case errors.Is(err, nss.ErrNotFound):
+		log.Warn("THE '"+group+"' GROUP DOES NOT EXIST: only root can use the locker CLI. Create it with "+
+			"'groupadd --system "+group+"', add users with 'usermod -aG "+group+" USER' and restart lockerd",
+			zap.String("socket", path))
+	default:
+		log.Warn("CANNOT LOOK UP THE '"+group+"' GROUP: only root can use the locker CLI until lockerd is "+
+			"restarted with the group available", zap.String("socket", path), zap.Error(err))
 	}
 
-	// Add lifecycle hooks to start and stop the gRPC server.
+	lis, err := unixsock.Listen(path, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("listen on %s: %w", path, err)
+	}
+	fields := []zap.Field{zap.String("socket", path), zap.String("mode", fmt.Sprintf("%04o", mode))}
+	if mode == unixsock.GroupMode {
+		fields = append(fields, zap.String("group", group), zap.Uint32("gid", gid))
+	}
+	log.Info("listening on unix socket", fields...)
+	return lis, nil
+}
+
+// NewGRPCServer creates the gRPC server, registers the LockerService and sets up lifecycle hooks. The server
+// listens on the unix socket at cfg.SocketPath and authenticates every connection with the peer's SO_PEERCRED
+// credentials; RPCs without them are rejected with codes.Unauthenticated.
+func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, svc locker.LockerServiceServer, res *nss.Resolver) (*grpc.Server, error) {
+	lis, err := listenSocket(cfg.SocketPath, server.DefaultLockerGroup, res.GroupID, log)
+	if err != nil {
+		return nil, err
+	}
+	srv := newAuthenticatedServer(svc)
+
 	lc.Append(fx.Hook{
 		OnStart: func(ctx context.Context) error {
-			log.Info("Starting gRPC server", zap.String("address", cfg.GRPCAddress))
+			log.Info("Starting gRPC server", zap.String("socket", cfg.SocketPath))
 			go func() {
-				if err := server.Serve(lis); err != nil {
+				if err := srv.Serve(lis); err != nil {
 					log.Error("gRPC server error", zap.Error(err))
 				}
 			}()
@@ -61,11 +108,42 @@ func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, 
 		},
 		OnStop: func(ctx context.Context) error {
 			log.Info("Stopping gRPC server")
-			server.GracefulStop()
+			srv.GracefulStop() // Closes the listener, which removes the socket.
 			return nil
 		},
 	})
-	return server, nil
+	return srv, nil
+}
+
+// newAuthenticatedServer returns a gRPC server for svc that accepts only unix socket connections, attaches the
+// peer credentials to every RPC and rejects RPCs without them.
+func newAuthenticatedServer(svc locker.LockerServiceServer) *grpc.Server {
+	srv := grpc.NewServer(
+		grpc.Creds(peercred.NewTransportCredentials()),
+		grpc.ChainUnaryInterceptor(peercred.UnaryServerInterceptor),
+		grpc.ChainStreamInterceptor(peercred.StreamServerInterceptor),
+	)
+	locker.RegisterLockerServiceServer(srv, svc)
+	return srv
+}
+
+// NewResolver returns the NSS resolver used to identify callers and to find the locker group.
+func NewResolver() *nss.Resolver {
+	return nss.New()
+}
+
+// NewLockerService returns the LockerService implementation. Callers are resolved through res, and their sessions
+// are checked with sc when it is a *session.Checker.
+func NewLockerService(ctrl controller.LockController, log *zap.Logger, res *nss.Resolver, sc controller.SessionChecker) locker.LockerServiceServer {
+	opts := []server.Option{
+		server.WithUserName(res.UserName),
+		server.WithGroups(res.GroupNames),
+		server.WithLockerGroup(server.DefaultLockerGroup),
+	}
+	if q, ok := sc.(*session.Checker); ok {
+		opts = append(opts, server.WithSessionQuery(q.Query))
+	}
+	return server.NewLockerServiceServer(ctrl, log, opts...)
 }
 
 // RegisterControllerLifecycle starts the lock controller (restoring any lock left on disk) when the application
@@ -171,7 +249,7 @@ func loadConfig(path string, explicit bool, getenv func(string) string) (*config
 		zap.String("lock_file_location", cfg.LockFileLocation),
 		zap.String("log_level", cfg.LogLevel),
 		zap.Bool("fail_open", cfg.FailOpen),
-		zap.String("grpc_address", cfg.GRPCAddress),
+		zap.String("socket_path", cfg.SocketPath),
 		zap.Strings("bypass_users", cfg.BypassUsers),
 		zap.Strings("bypass_groups", cfg.BypassGroups),
 	)
@@ -245,7 +323,8 @@ func appOptions(cfg *config.Configuration, log *zap.Logger) fx.Option {
 		fx.Provide(
 			NewSessionChecker,
 			NewController,
-			server.NewLockerServiceServer,
+			NewResolver,
+			NewLockerService,
 			NewGRPCServer,
 		),
 		// The controller hook is registered first so it starts before, and stops after, the gRPC server.

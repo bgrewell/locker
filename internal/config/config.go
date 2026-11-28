@@ -28,8 +28,17 @@ const DefaultLockFileLocation = "/var/lib/locker/locker.lock"
 // DefaultLogLevel is the default lockerd log level.
 const DefaultLogLevel = "info"
 
-// DefaultGRPCAddress is the default address lockerd listens on and the CLI connects to.
-const DefaultGRPCAddress = "localhost:5128"
+// DefaultSocketPath is the default path of the unix socket lockerd listens on. The locker CLI always connects to
+// this path.
+const DefaultSocketPath = "/run/locker/lockerd.sock"
+
+// removedKeys maps configuration keys that are no longer supported to the message explaining what replaced them.
+// Load rejects a file holding one of them with that message, so an administrator upgrading an old configuration
+// knows what to change.
+var removedKeys = map[string]string{
+	"grpc_address": "grpc_address is no longer supported: lockerd now listens only on a unix socket; " +
+		"replace it with socket_path (default " + DefaultSocketPath + ")",
+}
 
 // MaxConfigSize is the largest configuration file Load accepts.
 const MaxConfigSize = 64 << 10
@@ -50,8 +59,8 @@ type Configuration struct {
 	LogLevel string `yaml:"log_level"`
 	// FailOpen decides whether an unreadable lockfile lets everyone in (true) or keeps the system locked (false).
 	FailOpen bool `yaml:"fail_open"`
-	// GRPCAddress is the address lockerd listens on and the CLI connects to.
-	GRPCAddress string `yaml:"grpc_address"`
+	// SocketPath is the absolute path of the unix socket lockerd listens on.
+	SocketPath string `yaml:"socket_path"`
 	// BypassUsers may always log in, even when the system is locked.
 	BypassUsers []string `yaml:"bypass_users"`
 	// BypassGroups lists groups whose members may always log in. Groups that do not exist are ignored.
@@ -65,7 +74,7 @@ func Default() *Configuration {
 		LockFileLocation: DefaultLockFileLocation,
 		LogLevel:         DefaultLogLevel,
 		FailOpen:         false,
-		GRPCAddress:      DefaultGRPCAddress,
+		SocketPath:       DefaultSocketPath,
 		BypassUsers:      []string{"root"},
 		BypassGroups:     []string{"sudo", "admin", "wheel"},
 	}
@@ -130,6 +139,9 @@ func Load(path string, opts ...Option) (*Configuration, error) {
 
 // parse decodes data over the defaults and validates the result.
 func parse(data []byte) (*Configuration, error) {
+	if err := checkRemovedKeys(data); err != nil {
+		return nil, err
+	}
 	cfg := Default()
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -150,6 +162,25 @@ func parse(data []byte) (*Configuration, error) {
 	return cfg, nil
 }
 
+// checkRemovedKeys returns an error naming the replacement of the first top-level key in data that is listed in
+// removedKeys. Data that does not parse as a YAML mapping is left for the full decoder to report.
+func checkRemovedKeys(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 {
+		return nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if msg, ok := removedKeys[root.Content[i].Value]; ok {
+			return fmt.Errorf("line %d: %s", root.Content[i].Line, msg)
+		}
+	}
+	return nil
+}
+
 // Validate reports the first invalid value in c.
 func (c *Configuration) Validate() error {
 	if c.LockFileLocation == "" {
@@ -164,8 +195,12 @@ func (c *Configuration) Validate() error {
 	default:
 		return fmt.Errorf("log_level %q must be one of debug, info, warn, error", c.LogLevel)
 	}
-	if strings.TrimSpace(c.GRPCAddress) == "" {
-		return errors.New("grpc_address must not be empty")
+	if c.SocketPath == "" {
+		return errors.New("socket_path must not be empty")
+	}
+	if !filepath.IsAbs(c.SocketPath) || filepath.Clean(c.SocketPath) != c.SocketPath ||
+		filepath.Dir(c.SocketPath) == c.SocketPath {
+		return fmt.Errorf("socket_path %q must be a clean absolute file path", c.SocketPath)
 	}
 	for _, u := range c.BypassUsers {
 		if strings.TrimSpace(u) == "" {

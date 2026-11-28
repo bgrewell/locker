@@ -207,11 +207,13 @@ The file must be a regular file (not a symlink) owned by root, not writable by g
 | `lock_file_location` | `/var/lib/locker/locker.lock` | Absolute path of the lockfile. `/var/lib` survives reboots, so a lock does too (unlike `/var/lock`, which is a tmpfs on most distributions). |
 | `log_level` | `info` | lockerd log level: `debug`, `info`, `warn` or `error`. |
 | `fail_open` | `false` | When the lockfile exists but cannot be read or is untrusted: `false` keeps the system locked for everyone except bypass users and groups; `true` lets everyone in. |
-| `grpc_address` | `localhost:5128` | Address lockerd listens on and the CLI connects to. |
+| `socket_path` | `/run/locker/lockerd.sock` | Absolute path of the unix socket lockerd listens on, owned by `root:locker` with mode `0660` (`0600` if the `locker` group does not exist). The CLI always connects to `/run/locker/lockerd.sock`, and the systemd unit only makes `/run/locker` writable, so change this only for testing. A stale socket left at the path is replaced; any other file there stops lockerd from starting. |
 | `bypass_users` | `[root]` | Users who may always log in. `root` is always allowed whatever this list says, even if it is empty or null. |
 | `bypass_groups` | `[sudo, admin, wheel]` | Groups whose members may always log in, so by default every `sudo`, `admin` and `wheel` member can log in during a lock. Groups that do not exist on the system are ignored, so the default covers Debian/Ubuntu (`sudo`, `admin`) and RHEL-family (`wheel`) systems. |
 
 The shipped [`config/config.yaml`](config/config.yaml) sets exactly these defaults.
+
+`grpc_address` is no longer accepted: lockerd no longer listens on TCP. A file that still sets it is rejected with an error naming its replacement, `socket_path`, and the defaults apply until the key is removed.
 
 ---
 
