@@ -112,8 +112,8 @@ In this order, stopping at the first error:
    overwritten; the new default is written to `config.yaml.new` instead, and the
    installer warns loudly if the existing file is not owned by root or is writable by
    group or others, since lockerd and the PAM module then ignore it. The one exception
-   is a v0.1.x config (it has `grpc_address`), which v0.1.x never read and this version
-   rejects: it is moved to `config.yaml.v0-backup.<timestamp>` and replaced by the new
+   is a v0.1.x config (it has `grpc_address`). v0.1.x never read it, so its values (such
+   as `fail_open: true`) were never in effect and are not carried over: it is moved to `config.yaml.v0-backup.<timestamp>` and replaced by the new
    default. Re-apply any custom `bypass_users` or `bypass_groups` by hand.
 4. Creates `/var/lib/locker` (root, `0755`), where the lock file lives.
 5. Creates the `locker` system group.

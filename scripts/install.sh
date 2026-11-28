@@ -368,7 +368,9 @@ check_module_loads() {
     # a PAM service that already lists the module, which is what this check
     # must happen before.
     if command -v python3 >/dev/null 2>&1; then
-        if ! out="$(python3 -I -S -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$path" 2>&1)"; then
+        if ! python3 -I -S -c 'import ctypes' >/dev/null 2>&1; then
+            info "python3 has no ctypes module; skipping the dlopen test of ${path}"
+        elif ! out="$(python3 -I -S -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$path" 2>&1)"; then
             die "${path} failed to load with dlopen: ${out}"
         fi
     else
@@ -471,9 +473,8 @@ is_legacy_config() {
 
 # migrate_legacy_config moves a v0.1.x config aside and installs the new
 # default in its place. v0.1.x never read its config file, so none of the old
-# values (such as fail_open: true) were ever in effect; carrying them over
-# would change behaviour, and leaving the file would make lockerd and the PAM
-# module reject it and fall back to defaults with a warning on every load.
+# values (such as fail_open: true) were ever in effect; leaving the file in
+# place would start enforcing them now and silently weaken the lock.
 migrate_legacy_config() {
     local src="$1" cfg="$2" backup n=1
     backup="${cfg}.v0-backup.$(date +%Y%m%d%H%M%S)"
@@ -486,7 +487,7 @@ migrate_legacy_config() {
     cat <<EOF
 
 [locker] NOTICE: Migrated the v0.1.x config ${CONFIG_DIR}/config.yaml (it uses
-[locker] NOTICE: grpc_address, which this version no longer accepts).
+[locker] NOTICE: grpc_address, which only v0.1.x configs contain).
 [locker] NOTICE:   Old file moved to: ${backup#"$ROOT"}
 [locker] NOTICE:   Installed the new default config in its place.
 [locker] NOTICE: v0.1.x never read its config file, so the old values were never

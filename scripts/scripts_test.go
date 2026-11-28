@@ -89,6 +89,10 @@ echo "	libpam.so.0 => /lib/x86_64-linux-gnu/libpam.so.0 (0x00007f00)"
 [ -n "$STUB_LDD_MISSING" ] && echo "$1: /lib/x86_64-linux-gnu/libc.so.6: version \` + "`" + `GLIBC_2.34' not found (required by $1)" >&2
 echo "	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f01)"`,
 	"python3": `log "$@"
+if [ "$4" = "import ctypes" ]; then
+	[ -z "$STUB_NO_CTYPES" ]
+	exit
+fi
 [ -z "$STUB_DLOPEN_FAIL" ] && exit 0
 echo "OSError: $5: cannot open shared object file" >&2
 exit 1`,
@@ -834,6 +838,19 @@ func TestInstallWarnsAboutUntrustedConfig(t *testing.T) {
 				t.Errorf("config changed: %q", got)
 			}
 		})
+	}
+}
+
+func TestInstallSkipsDlopenWithoutCtypes(t *testing.T) {
+	e := newEnv(t, debianSSHD)
+	e.extraEnv = []string{"STUB_NO_CTYPES=1", "STUB_DLOPEN_FAIL=1"}
+	out, code := e.installFromDir()
+	mustSucceed(t, out, code)
+	if !strings.Contains(out, "no ctypes module") {
+		t.Errorf("missing the ctypes skip notice:\n%s", out)
+	}
+	if !accountRe.MatchString(e.read("etc/pam.d/sshd")) {
+		t.Errorf("PAM was not configured:\n%s", e.read("etc/pam.d/sshd"))
 	}
 }
 

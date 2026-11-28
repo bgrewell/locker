@@ -48,4 +48,4 @@ jobs:
           LOCKER_MAX_GLIBC: '2.28'
 
       - name: Show the glibc versions the released module needs
-        run: objdump -T dist/pam_locker_linux_amd64_v1/pam_locker.so | grep -o 'GLIBC_[0-9.]*' | sort -u -V
+        run: find dist -name pam_locker.so -exec objdump -T {} \; | grep -o 'GLIBC_[0-9.]*' | sort -u -V
