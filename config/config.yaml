@@ -18,8 +18,10 @@ fail_open: false
 # Address lockerd listens on and the locker CLI connects to.
 grpc_address: "localhost:5128"
 
-# Users who may always log in, even when the system is locked.
+# Users who may always log in, even when the system is locked. root is always allowed in addition to this list,
+# even if the list is empty or null, so this setting can never lock root out.
 bypass_users: ["root"]
 
-# Groups whose members may always log in, even when the system is locked. Groups that do not exist are ignored.
+# Groups whose members may always log in, even when the system is locked, so sudo, admin and wheel members are
+# never locked out by default. Groups that do not exist are ignored.
 bypass_groups: ["sudo", "admin", "wheel"]
