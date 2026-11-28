@@ -20,10 +20,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
-	"time"
 
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
@@ -34,98 +32,13 @@ import (
 	locker "locker/api/go"
 	"locker/internal/config"
 	"locker/internal/nss"
-	"locker/internal/peercred"
 	"locker/internal/session"
-	"locker/internal/unixsock"
 	"locker/pkg/controller"
 	"locker/pkg/server"
 )
 
 // configEnv names the environment variable that overrides the configuration path when --config is not given.
 const configEnv = "LOCKER_CONFIG"
-
-// groupLookupTimeout bounds the lookup of the locker group when the socket is created.
-const groupLookupTimeout = 10 * time.Second
-
-// GroupIDFunc returns the ID of the named group, or an error wrapping nss.ErrNotFound if there is no such group.
-type GroupIDFunc func(ctx context.Context, name string) (uint32, error)
-
-// listenSocket creates the API socket at path. It is owned by the group named group (looked up with groupID) and
-// has mode 0660, so root and members of that group can connect. If the group does not exist, or cannot be looked
-// up, a prominent warning is logged and the socket falls back to mode 0600, so only root can connect; lockerd still
-// starts so that existing locks keep being enforced.
-func listenSocket(path, group string, groupID GroupIDFunc, log *zap.Logger) (net.Listener, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), groupLookupTimeout)
-	defer cancel()
-
-	var opts []unixsock.Option
-	mode := unixsock.DefaultMode
-	gid, err := groupID(ctx, group)
-	switch {
-	case err == nil:
-		opts = append(opts, unixsock.WithGroup(int(gid)))
-		mode = unixsock.GroupMode
-	case errors.Is(err, nss.ErrNotFound):
-		log.Warn("THE '"+group+"' GROUP DOES NOT EXIST: only root can use the locker CLI. Create it with "+
-			"'groupadd --system "+group+"', add users with 'usermod -aG "+group+" USER' and restart lockerd",
-			zap.String("socket", path))
-	default:
-		log.Warn("CANNOT LOOK UP THE '"+group+"' GROUP: only root can use the locker CLI until lockerd is "+
-			"restarted with the group available", zap.String("socket", path), zap.Error(err))
-	}
-
-	lis, err := unixsock.Listen(path, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", path, err)
-	}
-	fields := []zap.Field{zap.String("socket", path), zap.String("mode", fmt.Sprintf("%04o", mode))}
-	if mode == unixsock.GroupMode {
-		fields = append(fields, zap.String("group", group), zap.Uint32("gid", gid))
-	}
-	log.Info("listening on unix socket", fields...)
-	return lis, nil
-}
-
-// NewGRPCServer creates the gRPC server, registers the LockerService and sets up lifecycle hooks. The server
-// listens on the unix socket at cfg.SocketPath and authenticates every connection with the peer's SO_PEERCRED
-// credentials; RPCs without them are rejected with codes.Unauthenticated.
-func NewGRPCServer(lc fx.Lifecycle, cfg *config.Configuration, log *zap.Logger, svc locker.LockerServiceServer, res *nss.Resolver) (*grpc.Server, error) {
-	lis, err := listenSocket(cfg.SocketPath, server.DefaultLockerGroup, res.GroupID, log)
-	if err != nil {
-		return nil, err
-	}
-	srv := newAuthenticatedServer(svc)
-
-	lc.Append(fx.Hook{
-		OnStart: func(ctx context.Context) error {
-			log.Info("Starting gRPC server", zap.String("socket", cfg.SocketPath))
-			go func() {
-				if err := srv.Serve(lis); err != nil {
-					log.Error("gRPC server error", zap.Error(err))
-				}
-			}()
-			return nil
-		},
-		OnStop: func(ctx context.Context) error {
-			log.Info("Stopping gRPC server")
-			srv.GracefulStop() // Closes the listener, which removes the socket.
-			return nil
-		},
-	})
-	return srv, nil
-}
-
-// newAuthenticatedServer returns a gRPC server for svc that accepts only unix socket connections, attaches the
-// peer credentials to every RPC and rejects RPCs without them.
-func newAuthenticatedServer(svc locker.LockerServiceServer) *grpc.Server {
-	srv := grpc.NewServer(
-		grpc.Creds(peercred.NewTransportCredentials()),
-		grpc.ChainUnaryInterceptor(peercred.UnaryServerInterceptor),
-		grpc.ChainStreamInterceptor(peercred.StreamServerInterceptor),
-	)
-	locker.RegisterLockerServiceServer(srv, svc)
-	return srv
-}
 
 // NewResolver returns the NSS resolver used to identify callers and to find the locker group.
 func NewResolver() *nss.Resolver {

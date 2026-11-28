@@ -122,6 +122,29 @@ func Listen(path string, opts ...Option) (net.Listener, error) {
 	return lis, nil
 }
 
+// SetGroup gives the socket at path to group gid and sets mode GroupMode, for a socket created without a group
+// because the group could not be looked up at the time. Anything other than a socket at path is refused with
+// ErrNotSocket.
+func SetGroup(path string, gid int) error {
+	if gid < 0 {
+		return fmt.Errorf("invalid gid %d", gid)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Type() != fs.ModeSocket {
+		return fmt.Errorf("%w: %s is a %s", ErrNotSocket, path, typeName(fi.Mode()))
+	}
+	if err := os.Lchown(path, -1, gid); err != nil {
+		return fmt.Errorf("set socket group: %w", err)
+	}
+	if err := os.Chmod(path, GroupMode); err != nil {
+		return fmt.Errorf("set socket mode: %w", err)
+	}
+	return nil
+}
+
 // listenPrivate binds the socket at path with a umask that leaves it accessible to its owner only.
 func listenPrivate(path string) (net.Listener, error) {
 	old := unix.Umask(0o177)

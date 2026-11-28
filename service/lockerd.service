@@ -1,6 +1,10 @@
 [Unit]
 Description=Locker Daemon (lockerd)
 Documentation=https://github.com/bgrewell/locker
+# lockerd looks up the locker group and its callers through NSS (SSSD, LDAP). If the group lookup still fails at
+# start-up, lockerd serves a root-only socket and retries in the background.
+Wants=nss-user-lookup.target
+After=nss-user-lookup.target
 
 [Service]
 Type=simple

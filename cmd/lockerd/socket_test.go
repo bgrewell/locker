@@ -51,16 +51,18 @@ func TestListenSocket(t *testing.T) {
 	broken := func(context.Context, string) (uint32, error) { return 0, errors.New("sssd is down") }
 
 	tests := []struct {
-		name     string
-		groupID  GroupIDFunc
-		setup    func(t *testing.T, path string)
-		wantMode fs.FileMode
-		wantWarn string
-		wantErr  error
+		name      string
+		groupID   GroupIDFunc
+		setup     func(t *testing.T, path string)
+		wantMode  fs.FileMode
+		wantWarn  string
+		wantErr   error
+		wantRetry bool
 	}{
 		{name: "group exists", groupID: found, wantMode: unixsock.GroupMode},
 		{name: "group missing", groupID: missing, wantMode: unixsock.DefaultMode, wantWarn: "GROUP DOES NOT EXIST"},
-		{name: "group lookup fails", groupID: broken, wantMode: unixsock.DefaultMode, wantWarn: "CANNOT LOOK UP"},
+		{name: "group lookup fails", groupID: broken, wantMode: unixsock.DefaultMode, wantWarn: "CANNOT LOOK UP",
+			wantRetry: true},
 		{
 			name: "stale socket replaced", groupID: found, wantMode: unixsock.GroupMode,
 			setup: func(t *testing.T, path string) {
@@ -88,7 +90,10 @@ func TestListenSocket(t *testing.T) {
 				tt.setup(t, path)
 			}
 			core, logs := observer.New(zapcore.DebugLevel)
-			lis, err := listenSocket(path, "locker", tt.groupID, zap.New(core))
+			lis, retry, err := listenSocket(path, "locker", tt.groupID, zap.New(core))
+			if (retry != nil) != tt.wantRetry {
+				t.Errorf("retrier returned = %t, want %t", retry != nil, tt.wantRetry)
+			}
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("listenSocket() error = %v, want %v", err, tt.wantErr)
