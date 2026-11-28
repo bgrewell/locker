@@ -24,10 +24,15 @@ type AlreadyLockedError struct {
 	UID int
 	// LockedAt is when the current lock was taken; it is zero for lockfiles written before it was recorded.
 	LockedAt time.Time
+	// Corrupt is true when the system is held by an unreadable lockfile whose holder is unknown.
+	Corrupt bool
 }
 
 // Error returns a message naming the current lock holder.
 func (e *AlreadyLockedError) Error() string {
+	if e.Corrupt {
+		return "system is locked by an unreadable lockfile; unlock to clear it"
+	}
 	msg := fmt.Sprintf("system is already locked by %s (uid %d)", e.User, e.UID)
 	if !e.LockedAt.IsZero() {
 		msg += " since " + e.LockedAt.Format(time.RFC3339)

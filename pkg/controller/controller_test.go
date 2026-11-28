@@ -59,6 +59,7 @@ func (f *fakeSessions) IdleSince(context.Context, lock.LockFile) (time.Time, err
 
 type harness struct {
 	lc    *StandardLockController
+	cfg   *config.Configuration
 	clock *fakeClock
 	path  string
 }
@@ -75,7 +76,7 @@ func newHarness(t *testing.T, opts ...Option) *harness {
 			t.Errorf("Stop() error = %v", err)
 		}
 	})
-	return &harness{lc: lc, clock: clock, path: path}
+	return &harness{lc: lc, cfg: cfg, clock: clock, path: path}
 }
 
 // waitFor polls cond every millisecond until it returns true or the deadline passes.
@@ -183,6 +184,12 @@ func TestLockErrors(t *testing.T) {
 			name:   "nil request",
 			req:    nil,
 			wantIs: ErrInvalidLock,
+		},
+		{
+			name:      "empty user",
+			req:       &lock.LockFile{UID: 1000},
+			wantIs:    ErrInvalidLock,
+			wantInMsg: "missing user",
 		},
 	}
 
@@ -378,59 +385,65 @@ func TestEvaluateStaleGeneration(t *testing.T) {
 }
 
 func TestStartRestore(t *testing.T) {
-	tests := []struct {
-		name       string
-		content    func(now time.Time) string
-		wantStatus lock.LockStatus
-		wantFile   bool
-		wantAside  bool
-	}{
-		{
-			name:       "no lockfile",
-			wantStatus: lock.StatusUnlocked,
-		},
-		{
-			name: "valid lock without expiry",
-			content: func(time.Time) string {
-				return `{"user":"alice","uid":1000,"unlock_on_exit":false}`
+	validNoExpiry := func(time.Time) string { return `{"user":"alice","uid":1000,"unlock_on_exit":false}` }
+	validFuture := func(now time.Time) string {
+		return fmt.Sprintf(`{"user":"alice","uid":1000,"unlock_time":%q,"unlock_on_exit":false}`,
+			now.Add(time.Hour).Format(time.RFC3339Nano))
+	}
+	expired := func(now time.Time) string {
+		return fmt.Sprintf(`{"user":"alice","uid":1000,"unlock_time":%q,"unlock_on_exit":false}`,
+			now.Add(-time.Second).Format(time.RFC3339Nano))
+	}
+	corruptContents := map[string]string{
+		"truncated":  `{"user": "ali`,
+		"empty":      "",
+		"json null":  "null",
+		"empty user": `{"user":"","uid":1000}`,
+		"no user":    `{"uid":1000}`,
+	}
+
+	type tc struct {
+		name        string
+		failOpen    bool
+		content     func(now time.Time) string
+		wantStatus  lock.LockStatus
+		wantUser    string
+		wantFile    bool
+		wantAside   bool
+		wantCorrupt bool
+	}
+	tests := []tc{
+		{name: "no lockfile", wantStatus: lock.StatusUnlocked},
+		{name: "valid lock without expiry", content: validNoExpiry, wantStatus: lock.StatusLocked, wantUser: "alice", wantFile: true},
+		{name: "valid lock with future expiry", content: validFuture, wantStatus: lock.StatusLocked, wantUser: "alice", wantFile: true},
+		{name: "expired lock", content: expired, wantStatus: lock.StatusUnlocked},
+		{name: "expired lock fail open", failOpen: true, content: expired, wantStatus: lock.StatusUnlocked},
+	}
+	for name, body := range corruptContents {
+		body := body
+		tests = append(tests,
+			tc{
+				name:        name + " fail closed",
+				content:     func(time.Time) string { return body },
+				wantStatus:  lock.StatusLocked,
+				wantUser:    UnknownHolder,
+				wantFile:    true,
+				wantCorrupt: true,
 			},
-			wantStatus: lock.StatusLocked,
-			wantFile:   true,
-		},
-		{
-			name: "valid lock with future expiry",
-			content: func(now time.Time) string {
-				return fmt.Sprintf(`{"user":"alice","uid":1000,"unlock_time":%q,"unlock_on_exit":false}`,
-					now.Add(time.Hour).Format(time.RFC3339Nano))
+			tc{
+				name:       name + " fail open",
+				failOpen:   true,
+				content:    func(time.Time) string { return body },
+				wantStatus: lock.StatusUnlocked,
+				wantAside:  true,
 			},
-			wantStatus: lock.StatusLocked,
-			wantFile:   true,
-		},
-		{
-			name: "expired lock",
-			content: func(now time.Time) string {
-				return fmt.Sprintf(`{"user":"alice","uid":1000,"unlock_time":%q,"unlock_on_exit":false}`,
-					now.Add(-time.Second).Format(time.RFC3339Nano))
-			},
-			wantStatus: lock.StatusUnlocked,
-		},
-		{
-			name:       "corrupt lockfile",
-			content:    func(time.Time) string { return `{"user": "ali` },
-			wantStatus: lock.StatusUnlocked,
-			wantAside:  true,
-		},
-		{
-			name:       "empty lockfile",
-			content:    func(time.Time) string { return "" },
-			wantStatus: lock.StatusUnlocked,
-			wantAside:  true,
-		},
+		)
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
+			h.cfg.FailOpen = tt.failOpen
 			if tt.content != nil {
 				if err := os.WriteFile(h.path, []byte(tt.content(h.clock.Now())), 0o644); err != nil {
 					t.Fatalf("WriteFile() error = %v", err)
@@ -449,32 +462,98 @@ func TestStartRestore(t *testing.T) {
 			if st != tt.wantStatus {
 				t.Fatalf("Status() = %v, want %v", st, tt.wantStatus)
 			}
-			if st == lock.StatusLocked && lf.User != "alice" {
-				t.Errorf("restored user = %q, want alice", lf.User)
+			if st == lock.StatusLocked && lf.User != tt.wantUser {
+				t.Errorf("Status() user = %q, want %q", lf.User, tt.wantUser)
+			}
+			if tt.wantCorrupt && !strings.Contains(lf.Reason, "unreadable") {
+				t.Errorf("Status() reason = %q, want it to mention the unreadable lockfile", lf.Reason)
 			}
 			if got := fileExists(h.path); got != tt.wantFile {
 				t.Errorf("lockfile exists = %v, want %v", got, tt.wantFile)
 			}
-
-			aside, err := filepath.Glob(h.path + ".corrupt-*")
-			if err != nil {
-				t.Fatalf("Glob() error = %v", err)
-			}
-			if got := len(aside) == 1; got != tt.wantAside {
-				t.Errorf("corrupt copies = %v, want one: %v", aside, tt.wantAside)
+			if got := len(corruptCopies(t, h.path)) == 1; got != tt.wantAside {
+				t.Errorf("corrupt copy present = %v, want %v", got, tt.wantAside)
 			}
 
 			if st == lock.StatusLocked {
-				// The restored lock must be fully functional.
+				// The restored lock must be fully functional: it refuses new locks and can be unlocked.
 				if err := h.lc.Lock(&lock.LockFile{User: "bob"}); !errors.Is(err, ErrAlreadyLocked) {
 					t.Errorf("Lock() over restored lock error = %v, want ErrAlreadyLocked", err)
 				}
 				if err := h.lc.Unlock(); err != nil {
-					t.Errorf("Unlock() of restored lock error = %v", err)
+					t.Fatalf("Unlock() of restored lock error = %v", err)
+				}
+				if fileExists(h.path) {
+					t.Error("lockfile still present after Unlock")
+				}
+				if got := len(corruptCopies(t, h.path)) == 1; got != tt.wantCorrupt {
+					t.Errorf("corrupt copy after Unlock = %v, want %v", got, tt.wantCorrupt)
+				}
+				if err := h.lc.Lock(&lock.LockFile{User: "bob"}); err != nil {
+					t.Errorf("Lock() after Unlock error = %v", err)
 				}
 			}
 		})
 	}
+}
+
+func corruptCopies(t *testing.T, path string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil {
+		t.Fatalf("Glob() error = %v", err)
+	}
+	return matches
+}
+
+func TestCorruptLockErrorMessage(t *testing.T) {
+	h := newHarness(t)
+	if err := os.WriteFile(h.path, []byte("null"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if err := h.lc.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	err := h.lc.Lock(&lock.LockFile{User: "bob"})
+	var already *AlreadyLockedError
+	if !errors.As(err, &already) || !already.Corrupt {
+		t.Fatalf("Lock() error = %v, want corrupt AlreadyLockedError", err)
+	}
+	if !strings.Contains(err.Error(), "unreadable lockfile") {
+		t.Errorf("Lock() error = %q, want it to mention the unreadable lockfile", err)
+	}
+}
+
+func TestStartExpiredLockUnremovable(t *testing.T) {
+	h := newHarness(t)
+	lf := lock.LockFile{User: "alice", UnlockTime: h.clock.Now().Add(-time.Second)}
+	if err := lf.WriteLockfile(h.path); err != nil {
+		t.Fatalf("WriteLockfile() error = %v", err)
+	}
+	dir := filepath.Dir(h.path)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) // Restores write access so t.TempDir can clean up.
+	if err := os.Remove(h.path); err == nil {
+		t.Skip("directory permissions are not enforced (running as root?)")
+	}
+
+	if err := h.lc.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	// Memory agrees with disk: the expired lock is still held and the loop retries the unlock.
+	if st, lf := h.status(t); st != lock.StatusLocked || lf.User != "alice" {
+		t.Fatalf("Status() = %v, %+v; want locked by alice", st, lf)
+	}
+
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	waitFor(t, "processing loop to retry the expired unlock", func() bool {
+		st, _ := h.status(t)
+		return st == lock.StatusUnlocked && !fileExists(h.path)
+	})
 }
 
 func TestStartRestoredLockResumesTimer(t *testing.T) {
@@ -501,6 +580,19 @@ func TestStartUnreadableLockfile(t *testing.T) {
 	}
 	if err := h.lc.Start(); err == nil {
 		t.Fatal("Start() error = nil, want error for unreadable lockfile")
+	}
+	// A failed Start leaves the controller untouched and can be retried.
+	h.lc.mu.Lock()
+	started, locked, watching := h.lc.started, h.lc.lockedLocked(), h.lc.watchCancel != nil
+	h.lc.mu.Unlock()
+	if started || locked || watching {
+		t.Fatalf("after failed Start: started=%v locked=%v watching=%v, want all false", started, locked, watching)
+	}
+	if err := os.Remove(h.path); err != nil {
+		t.Fatalf("Remove() error = %v", err)
+	}
+	if err := h.lc.Start(); err != nil {
+		t.Fatalf("Start() retry error = %v", err)
 	}
 }
 
@@ -531,34 +623,121 @@ func TestStopIsIdempotentAndKeepsLockfile(t *testing.T) {
 }
 
 func TestWatcherExternalChanges(t *testing.T) {
-	t.Run("removal unlocks", func(t *testing.T) {
+	startLocked := func(t *testing.T) *harness {
+		t.Helper()
 		h := newHarness(t)
-		if err := h.lc.Lock(&lock.LockFile{User: "alice"}); err != nil {
+		if err := h.lc.Start(); err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		if err := h.lc.Lock(&lock.LockFile{User: "alice", Reason: "before"}); err != nil {
 			t.Fatalf("Lock() error = %v", err)
 		}
-		if err := os.Remove(h.path); err != nil {
-			t.Fatalf("Remove() error = %v", err)
-		}
+		return h
+	}
+	waitUnlocked := func(t *testing.T, h *harness) {
+		t.Helper()
 		waitFor(t, "watcher to observe removal", func() bool {
 			st, _ := h.status(t)
 			return st == lock.StatusUnlocked
 		})
+	}
+	waitHolder := func(t *testing.T, h *harness, user, reason string) {
+		t.Helper()
+		waitFor(t, "watcher to adopt "+user, func() bool {
+			_, lf := h.status(t)
+			return lf != nil && lf.User == user && lf.Reason == reason
+		})
+	}
+
+	t.Run("removal unlocks", func(t *testing.T) {
+		h := startLocked(t)
+		if err := os.Remove(h.path); err != nil {
+			t.Fatalf("Remove() error = %v", err)
+		}
+		waitUnlocked(t, h)
 	})
 
 	t.Run("rewrite reloads", func(t *testing.T) {
-		h := newHarness(t)
-		if err := h.lc.Lock(&lock.LockFile{User: "alice", Reason: "before"}); err != nil {
-			t.Fatalf("Lock() error = %v", err)
-		}
+		h := startLocked(t)
 		updated := lock.LockFile{User: "alice", Reason: "after"}
 		if err := updated.WriteLockfile(h.path); err != nil {
 			t.Fatalf("WriteLockfile() error = %v", err)
 		}
-		waitFor(t, "watcher to reload lockfile", func() bool {
-			_, lf := h.status(t)
-			return lf != nil && lf.Reason == "after"
-		})
+		waitHolder(t, h, "alice", "after")
 	})
+
+	t.Run("recreate after remove is adopted", func(t *testing.T) {
+		h := startLocked(t)
+		if err := os.Remove(h.path); err != nil {
+			t.Fatalf("Remove() error = %v", err)
+		}
+		waitUnlocked(t, h)
+
+		recreated := lock.LockFile{User: "carol", UID: 1003, Reason: "recreated", UnlockTime: h.clock.Now().Add(time.Minute)}
+		if err := recreated.WriteLockfile(h.path); err != nil {
+			t.Fatalf("WriteLockfile() error = %v", err)
+		}
+		waitHolder(t, h, "carol", "recreated")
+
+		// The adopted lock is protected and has a working processing loop.
+		if err := h.lc.Lock(&lock.LockFile{User: "bob"}); !errors.Is(err, ErrAlreadyLocked) {
+			t.Errorf("Lock() over adopted lock error = %v, want ErrAlreadyLocked", err)
+		}
+		h.clock.Advance(time.Minute)
+		waitUnlocked(t, h)
+	})
+
+	t.Run("lockfile created while never locked is adopted", func(t *testing.T) {
+		h := newHarness(t)
+		if err := h.lc.Start(); err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		external := lock.LockFile{User: "dave", Reason: "external"}
+		if err := external.WriteLockfile(h.path); err != nil {
+			t.Fatalf("WriteLockfile() error = %v", err)
+		}
+		waitHolder(t, h, "dave", "external")
+	})
+}
+
+func TestLockRefusesExistingFileOnDisk(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		wantUser    string
+		wantCorrupt bool
+	}{
+		{name: "valid lockfile", content: `{"user":"alice","uid":1000,"unlock_on_exit":false}`, wantUser: "alice"},
+		{name: "corrupt lockfile", content: `{"user": "ali`, wantUser: UnknownHolder, wantCorrupt: true},
+		{name: "null lockfile", content: `null`, wantUser: UnknownHolder, wantCorrupt: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The controller is never started, so nothing has read the file into memory.
+			h := newHarness(t)
+			if err := os.WriteFile(h.path, []byte(tt.content), 0o644); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+
+			err := h.lc.Lock(&lock.LockFile{User: "bob", UID: 1001})
+			var already *AlreadyLockedError
+			if !errors.As(err, &already) {
+				t.Fatalf("Lock() error = %v, want AlreadyLockedError", err)
+			}
+			if already.Corrupt != tt.wantCorrupt {
+				t.Errorf("AlreadyLockedError.Corrupt = %v, want %v", already.Corrupt, tt.wantCorrupt)
+			}
+
+			data, rerr := os.ReadFile(h.path)
+			if rerr != nil || string(data) != tt.content {
+				t.Errorf("lockfile on disk = %q (err %v), want it untouched", data, rerr)
+			}
+			if st, lf := h.status(t); st != lock.StatusLocked || lf.User != tt.wantUser {
+				t.Errorf("Status() = %v, %+v; want locked by %q", st, lf, tt.wantUser)
+			}
+		})
+	}
 }
 
 func TestConcurrentLockUnlockStatus(t *testing.T) {
