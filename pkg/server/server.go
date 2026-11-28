@@ -44,6 +44,7 @@ type LockerServiceServerImpl struct {
 	groups       GroupsFunc
 	sessionOf    SessionOfFunc
 	querySession SessionQueryFunc
+	userSession  UserSessionFunc
 	lockerGroup  string
 }
 

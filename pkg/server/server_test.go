@@ -103,6 +103,9 @@ const (
 	pidGone      = 500 // session no longer known to logind
 	pidBrokenSes = 600 // session lookup fails
 	pidAliceC    = 700 // alice on a console session "c2"
+	pidRootInA   = 900 // root (sudo) in alice's session "3"
+	pidRootClose = 901 // root (sudo) in alice's closing session "6"
+	pidRootGone  = 902 // root (sudo) in a session logind no longer knows
 )
 
 // errLookup is the infrastructure failure returned by the broken fakes.
@@ -116,7 +119,7 @@ func testIdentity() []Option {
 	}
 	sessions := map[int32]string{
 		pidRoot: "c1", pidAlice: "3", pidBob: "4", pidEve: "5", pidBobInA: "3", pidClosing: "6", pidGone: "7",
-		pidAliceC: "c2",
+		pidAliceC: "c2", pidRootInA: "3", pidRootClose: "6", pidRootGone: "7",
 	}
 	infos := map[string]session.Info{
 		"c1": {State: "active", UID: uidRoot, TTY: "tty1"},
@@ -153,6 +156,10 @@ func testIdentity() []Option {
 				return id, nil
 			}
 			return "", session.ErrNoSession
+		}),
+		// By default nobody has a session to fall back on; TestLockSession overrides this.
+		WithUserSession(func(_ context.Context, uid uint32) (string, error) {
+			return "", fmt.Errorf("%w: uid %d", session.ErrNoSession, uid)
 		}),
 		WithSessionQuery(func(_ context.Context, id string) (session.Info, error) {
 			if info, ok := infos[id]; ok {
@@ -235,9 +242,9 @@ func TestToStatus(t *testing.T) {
 
 func TestNewLockerServiceServerDefaults(t *testing.T) {
 	srv := NewLockerServiceServer(&fakeController{}, nil,
-		WithUserName(nil), WithGroups(nil), WithSessionOf(nil), WithSessionQuery(nil), WithLockerGroup(""),
+		WithUserName(nil), WithGroups(nil), WithSessionOf(nil), WithSessionQuery(nil), WithUserSession(nil), WithLockerGroup(""),
 		WithClock(nil)).(*LockerServiceServerImpl)
-	if srv.userName == nil || srv.groups == nil || srv.sessionOf == nil || srv.querySession == nil || srv.now == nil {
+	if srv.userName == nil || srv.groups == nil || srv.sessionOf == nil || srv.querySession == nil || srv.userSession == nil || srv.now == nil {
 		t.Fatal("nil options must not clear the defaults")
 	}
 	if srv.lockerGroup != DefaultLockerGroup {
@@ -414,18 +421,49 @@ func TestLockSession(t *testing.T) {
 	timed := &locker.LockRequest{UnlockTime: durationpb.New(time.Hour)}
 	manual := &locker.LockRequest{}
 
+	fallback := func(id string, err error) []Option {
+		return []Option{WithUserSession(func(context.Context, uint32) (string, error) { return id, err })}
+	}
+	ambiguous := fmt.Errorf("%w: %w", session.ErrNoSession, session.ErrAmbiguousSession)
+
 	tests := []struct {
 		name        string
 		pid         int32
 		uid         uint32
 		req         *locker.LockRequest
+		opts        []Option
 		wantCode    codes.Code
 		wantMsg     string
 		wantSession string
+		wantTTY     string
 	}{
-		{name: "own session", pid: pidAlice, uid: uidAlice, req: onExit, wantSession: "3"},
+		{name: "own session", pid: pidAlice, uid: uidAlice, req: onExit, wantSession: "3", wantTTY: "pts/1"},
 		{name: "no session, unlock on exit", pid: pidCron, uid: uidAlice, req: onExit,
-			wantCode: codes.FailedPrecondition, wantMsg: "needs a login session"},
+			wantCode: codes.FailedPrecondition, wantMsg: "no login session could be determined"},
+		{name: "no session hint", pid: pidCron, uid: uidAlice, req: onExit,
+			wantCode: codes.FailedPrecondition, wantMsg: "--no-auto-unlock (optionally with --time-unlock or --until)"},
+		{name: "outside a session scope falls back to logind's choice", pid: pidCron, uid: uidAlice, req: onExit,
+			opts: fallback("3", nil), wantSession: "3", wantTTY: "pts/1"},
+		{name: "fallback to a console session", pid: pidCron, uid: uidAlice, req: idle,
+			opts: fallback("c2", nil), wantSession: "c2"},
+		{name: "fallback with several sessions", pid: pidCron, uid: uidAlice, req: onExit,
+			opts: fallback("", ambiguous), wantCode: codes.FailedPrecondition, wantMsg: "you have several open"},
+		{name: "fallback lookup failure", pid: pidCron, uid: uidAlice, req: onExit,
+			opts: fallback("", errLookup), wantCode: codes.Internal},
+		{name: "fallback session owned by another user", pid: pidCron, uid: uidAlice, req: onExit,
+			opts: fallback("4", nil), wantCode: codes.FailedPrecondition, wantMsg: "another user's session"},
+		{name: "fallback to a closing session", pid: pidCron, uid: uidAlice, req: onExit,
+			opts: fallback("6", nil), wantCode: codes.FailedPrecondition, wantMsg: "your login session is closing"},
+		{name: "fallback not needed for a manual lock", pid: pidCron, uid: uidAlice, req: manual,
+			opts: fallback("", errLookup)},
+		{name: "root in a user's session", pid: pidRootInA, uid: uidRoot, req: onExit,
+			wantSession: "3", wantTTY: "pts/1"},
+		{name: "root in a user's closing session", pid: pidRootClose, uid: uidRoot, req: onExit,
+			wantCode: codes.FailedPrecondition, wantMsg: "your login session is closing"},
+		{name: "root in a vanished session", pid: pidRootGone, uid: uidRoot, req: onExit,
+			wantCode: codes.FailedPrecondition, wantMsg: "no login session could be determined"},
+		{name: "root fallback to another user's session", pid: pidCron, uid: uidRoot, req: onExit,
+			opts: fallback("3", nil), wantCode: codes.FailedPrecondition, wantMsg: "another user's session"},
 		{name: "no session, idle unlock", pid: pidCron, uid: uidAlice, req: idle,
 			wantCode: codes.FailedPrecondition, wantMsg: "--no-auto-unlock"},
 		{name: "no session, time unlock", pid: pidCron, uid: uidAlice, req: timed},
@@ -434,16 +472,16 @@ func TestLockSession(t *testing.T) {
 			wantCode: codes.FailedPrecondition, wantMsg: "another user's session"},
 		{name: "another user's session, time unlock", pid: pidBobInA, uid: uidBob, req: timed},
 		{name: "closing session", pid: pidClosing, uid: uidAlice, req: onExit,
-			wantCode: codes.FailedPrecondition, wantMsg: "needs a login session"},
+			wantCode: codes.FailedPrecondition, wantMsg: "your login session is closing (you are logging out)"},
 		{name: "session unknown to logind", pid: pidGone, uid: uidAlice, req: idle,
-			wantCode: codes.FailedPrecondition, wantMsg: "needs a login session"},
+			wantCode: codes.FailedPrecondition, wantMsg: "no login session could be determined"},
 		{name: "session lookup failure", pid: pidBrokenSes, uid: uidAlice, req: onExit, wantCode: codes.Internal},
 		{name: "session lookup failure, manual unlock", pid: pidBrokenSes, uid: uidAlice, req: manual},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := &fakeController{}
-			srv := newTestServer(ctrl)
+			srv := newTestServer(ctrl, tt.opts...)
 			_, err := srv.Lock(as(tt.uid, tt.pid), tt.req)
 			checkCode(t, "Lock", err, tt.wantCode, tt.wantMsg)
 			if tt.wantCode != codes.OK {
@@ -452,8 +490,11 @@ func TestLockSession(t *testing.T) {
 				}
 				return
 			}
-			if ctrl.locked.Session != tt.wantSession {
-				t.Errorf("lockfile session = %q, want %q", ctrl.locked.Session, tt.wantSession)
+			if ctrl.locked.Session != tt.wantSession || ctrl.locked.TTY != tt.wantTTY {
+				t.Errorf("lockfile session = %q/%q, want %q/%q", ctrl.locked.Session, ctrl.locked.TTY, tt.wantSession, tt.wantTTY)
+			}
+			if ctrl.locked.UID != int(tt.uid) {
+				t.Errorf("lockfile uid = %d, want the caller %d", ctrl.locked.UID, tt.uid)
 			}
 			if tt.wantSession == "" && ctrl.locked.TTY != "" {
 				t.Errorf("lockfile tty = %q without a session", ctrl.locked.TTY)

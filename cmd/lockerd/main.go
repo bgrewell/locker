@@ -141,7 +141,7 @@ func NewLockerService(ctrl controller.LockController, log *zap.Logger, res *nss.
 		server.WithLockerGroup(server.DefaultLockerGroup),
 	}
 	if q, ok := sc.(*session.Checker); ok {
-		opts = append(opts, server.WithSessionQuery(q.Query))
+		opts = append(opts, server.WithSessionQuery(q.Query), server.WithUserSession(q.UserSession))
 	}
 	return server.NewLockerServiceServer(ctrl, log, opts...)
 }

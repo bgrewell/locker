@@ -34,6 +34,20 @@ type SessionOfFunc func(ctx context.Context, pid int32) (string, error)
 // SessionQueryFunc returns logind's view of session id, including its owner and terminal.
 type SessionQueryFunc func(ctx context.Context, id string) (session.Info, error)
 
+// UserSessionFunc returns the login session that stands for user uid when the caller's process is not in one. It
+// returns an error wrapping session.ErrNoSession when there is none to choose.
+type UserSessionFunc func(ctx context.Context, uid uint32) (string, error)
+
+// WithUserSession sets the function that picks a user's session when the caller's process is not in one. A nil
+// function is ignored. The default asks logind through session.New.
+func WithUserSession(f UserSessionFunc) Option {
+	return func(s *LockerServiceServerImpl) {
+		if f != nil {
+			s.userSession = f
+		}
+	}
+}
+
 // WithUserName sets the function that resolves a peer's uid to the user name recorded as the lock holder. A nil
 // function is ignored. The default looks the uid up through NSS.
 func WithUserName(f UserNameFunc) Option {
@@ -94,6 +108,7 @@ func defaultIdentity(s *LockerServiceServerImpl) {
 		return session.ForPID(session.DefaultProcDir, int(pid))
 	}
 	s.querySession = sessions.Query
+	s.userSession = sessions.UserSession
 	s.lockerGroup = DefaultLockerGroup
 }
 
@@ -180,10 +195,22 @@ var errSessionNotOwned = errors.New("session belongs to another user")
 // errSessionClosing marks a session that is being closed.
 var errSessionClosing = errors.New("session is closing")
 
-// callerSession returns the logind session of c's process and its terminal. The session must belong to c's uid
-// according to logind and must not be closing.
+// callerSession returns the logind session for c and its terminal.
+//
+// The session is the one named by the cgroup of c's process. When that names none (GNOME or KDE terminals, tmux or
+// screen under the user manager, systemd-run --user), it falls back to logind's choice for c's uid: the display
+// session, or the only open session (see session.Checker.UserSession).
+//
+// The session must exist and must not be closing. It must belong to c's uid according to logind, with one
+// exception: root may use the session named by its own cgroup whoever owns it, so "sudo locker lock" from a user's
+// session can unlock when that session ends. The owner is logged on that path but not stored.
 func (s *LockerServiceServerImpl) callerSession(ctx context.Context, c caller) (id, tty string, err error) {
+	fromCgroup := true
 	id, err = s.sessionOf(ctx, c.creds.PID)
+	if errors.Is(err, session.ErrNoSession) {
+		fromCgroup = false
+		id, err = s.userSession(ctx, c.creds.UID)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -197,27 +224,42 @@ func (s *LockerServiceServerImpl) callerSession(ctx context.Context, c caller) (
 		}
 		return "", "", err
 	}
-	if info.UID != int(c.creds.UID) {
-		return "", "", fmt.Errorf("%w: session %s is owned by uid %d, not %d", errSessionNotOwned, id, info.UID, c.creds.UID)
-	}
 	if info.State == "closing" {
 		return "", "", fmt.Errorf("%w: session %s", errSessionClosing, id)
+	}
+	if info.UID != int(c.creds.UID) {
+		if !c.creds.IsRoot() || !fromCgroup {
+			return "", "", fmt.Errorf("%w: session %s is owned by uid %d, not %d", errSessionNotOwned, id, info.UID, c.creds.UID)
+		}
+		s.log.Info("Lock RPC: root uses the session it runs in, owned by another user",
+			append(c.fields(), zap.String("session", id), zap.Int("session_owner_uid", info.UID))...)
 	}
 	return id, info.TTY, nil
 }
 
+// sessionHint tells the user how to lock without a login session.
+const sessionHint = "lock with --no-auto-unlock (optionally with --time-unlock or --until) and without " +
+	"--idle-time-unlock, or run locker from your login session"
+
 // sessionError converts a failure to find the caller's session, for a lock that needs one, into a status error.
 func (s *LockerServiceServerImpl) sessionError(c caller, err error) error {
-	const hint = "lock with --no-auto-unlock and without --idle-time-unlock, or run locker from your login session"
 	switch {
-	case errors.Is(err, session.ErrNoSession), errors.Is(err, errSessionClosing):
+	case errors.Is(err, errSessionClosing):
+		s.log.Info("Lock RPC refused: the login session is closing", append(c.fields(), zap.Error(err))...)
+		return status.Error(codes.FailedPrecondition, "your login session is closing (you are logging out), so it "+
+			"cannot hold a lock that unlocks on logout or when idle; "+sessionHint)
+	case errors.Is(err, session.ErrAmbiguousSession):
+		s.log.Info("Lock RPC refused: several login sessions", append(c.fields(), zap.Error(err))...)
+		return status.Error(codes.FailedPrecondition, "no login session could be determined for this lock: "+
+			"locker is not running inside a login session and you have several open, none of them primary; "+sessionHint)
+	case errors.Is(err, session.ErrNoSession):
 		s.log.Info("Lock RPC refused: no login session", append(c.fields(), zap.Error(err))...)
-		return status.Error(codes.FailedPrecondition, "unlocking on logout or when idle needs a login session, "+
-			"but locker is not running in one (for example it runs from cron or a service); "+hint)
+		return status.Error(codes.FailedPrecondition, "no login session could be determined for this lock, which "+
+			"unlocks on logout or when idle (for example locker runs from cron or a service); "+sessionHint)
 	case errors.Is(err, errSessionNotOwned):
 		s.log.Warn("Lock RPC refused: the caller's session belongs to another user", append(c.fields(), zap.Error(err))...)
 		return status.Error(codes.FailedPrecondition, "unlocking on logout or when idle needs a login session of "+
-			"your own, but locker is running in another user's session (for example under sudo or su); "+hint)
+			"your own, but locker is running in another user's session (for example under su); "+sessionHint)
 	default:
 		return s.toStatus("Lock", fmt.Errorf("find the caller's login session: %w", err))
 	}
