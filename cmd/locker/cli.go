@@ -18,7 +18,7 @@ import (
 const appName = "locker"
 
 // defaultRPCTimeout bounds each command's conversation with lockerd, including connecting.
-const defaultRPCTimeout = 5 * time.Second
+const defaultRPCTimeout = 15 * time.Second
 
 // shortUsage is printed when locker is run without a command or with an unknown one.
 const shortUsage = `Usage: locker <command> [flags]

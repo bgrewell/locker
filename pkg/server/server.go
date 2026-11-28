@@ -263,6 +263,11 @@ func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequ
 		LockedAt:      now,
 	}
 
+	// A client that gave up waiting must not end up holding a lock it was told it did not get.
+	if err := ctx.Err(); err != nil {
+		s.log.Info("Lock RPC abandoned by the client before locking", append(c.fields(), zap.Error(err))...)
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := s.ctrl.Lock(lf); err != nil {
 		s.log.Info("Lock RPC refused", append(c.fields(), zap.Error(err))...)
 		return nil, s.toStatus("Lock", err)

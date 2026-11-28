@@ -338,8 +338,10 @@ func TestRunFailures(t *testing.T) {
 			client:   &fakeClient{statusErr: status.Error(codes.Unauthenticated, "no peer information")},
 			wantExit: exitPermission, wantStderr: "lockerd could not identify you"},
 		{name: "lock without session", args: []string{"lock"},
-			client:   &fakeClient{lockErr: status.Error(codes.FailedPrecondition, "unlocking on logout or when idle needs a login session")},
-			wantExit: exitFailed, wantStderr: "needs a login session"},
+			client: &fakeClient{lockErr: status.Error(codes.FailedPrecondition, "no login session could be determined for this lock; "+
+				"lock with --no-auto-unlock (optionally with --time-unlock or --until)")},
+			wantExit: exitFailed, wantStderr: "cannot lock the system: no login session could be determined for this lock; " +
+				"lock with --no-auto-unlock (optionally with --time-unlock or --until)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
