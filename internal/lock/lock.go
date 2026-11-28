@@ -1,21 +1,36 @@
+// Package lock reads, writes and removes the lockfile shared by lockerd and the PAM module.
 package lock
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
+// LockStatus describes whether the system is currently locked.
 type LockStatus int
 
 const (
+	// StatusUnknown indicates that the lock state could not be determined.
 	StatusUnknown LockStatus = iota
+	// StatusLocked indicates that the system is locked.
 	StatusLocked
+	// StatusUnlocked indicates that the system is not locked.
 	StatusUnlocked
 )
+
+// ErrCorruptLockfile is returned (wrapped) by ReadLockfile when the lockfile exists but cannot be parsed.
+var ErrCorruptLockfile = errors.New("corrupt lockfile")
+
+// ErrNoLockfile is returned by RemoveLockfile when there is no lockfile to remove.
+var ErrNoLockfile = errors.New("system is not locked")
 
 // LockFile represents a lockfile on disk
 type LockFile struct {
@@ -30,56 +45,118 @@ type LockFile struct {
 	UnlockOnIdle  time.Duration `json:"unlock_on_idle,omitempty" yaml:"unlock_on_idle,omitempty"`
 	AllowedUsers  []string      `json:"allowed_users,omitempty" yaml:"allowed_users,omitempty"`
 	AllowedGroups []string      `json:"allowed_groups,omitempty" yaml:"allowed_groups,omitempty"`
+	LockedAt      time.Time     `json:"locked_at,omitempty" yaml:"locked_at,omitempty"`
 }
 
-// ReadLockfile reads a lockfile from disk and parses it into a LockFile struct
-func ReadLockfile(path string) (*LockFile, error) {
-	// Lockfiles are written in json format so just unmarshal it
-	lockfile := &LockFile{}
-
-	f, err := os.Open(path)
+// ReadLockfile reads a lockfile from disk and parses it into a LockFile struct.
+//
+// The lockfile lives in a location other users may be able to reach, so it is opened without following symlinks
+// and without blocking (a FIFO cannot stall the caller), and it is only trusted if it is a regular file owned by
+// root or the current effective uid (see WithTrustedOwners), is not writable by group or others, and sits in a
+// directory that passes CheckLockDir. Failing any of these returns an error wrapping ErrUntrustedLockfile. At most
+// MaxLockfileSize bytes are read; a larger file is corrupt. Because of this, a call never blocks on the file and
+// does a bounded amount of I/O.
+//
+// If the file does not exist the error from opening it is returned unwrapped, so callers can test it with
+// os.IsNotExist. If the file exists but cannot be decoded, the returned error wraps ErrCorruptLockfile.
+func ReadLockfile(path string, opts ...TrustOption) (*LockFile, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: %s is a symlink", ErrUntrustedLockfile, path)
+		}
 		return nil, err
 	}
-	defer f.Close()
+	defer func() {
+		_ = f.Close() // Read-only descriptor; a close error cannot lose data.
+	}()
 
-	// Unmarshal the file
-	err = json.NewDecoder(f).Decode(lockfile)
+	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stat lockfile: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file (%s)", ErrUntrustedLockfile, path, info.Mode().Type())
+	}
+	if reason := newTrustPolicy(opts).check(info); reason != "" {
+		return nil, fmt.Errorf("%w: %s: %s", ErrUntrustedLockfile, path, reason)
+	}
+	if err := CheckLockDir(filepath.Dir(path), opts...); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUntrustedLockfile, err)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxLockfileSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read lockfile: %w", err)
+	}
+	if len(data) > MaxLockfileSize {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrCorruptLockfile, path, MaxLockfileSize)
+	}
+
+	lockfile := &LockFile{}
+	if err := json.Unmarshal(data, lockfile); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrCorruptLockfile, path, err)
 	}
 
 	return lockfile, nil
 }
 
-// WriteLockfile writes a lockfile to disk
-func (lf LockFile) WriteLockfile(path string) error {
-	// Open the file for writing
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-
-	// Marshal the lockfile to json
+// WriteLockfile atomically writes the lockfile to path.
+//
+// The data is written to a temporary file in the same directory, synced, closed and then renamed over path, so a
+// concurrent reader (such as the PAM module) sees either the previous lockfile or the complete new one, never a
+// partially written file. The resulting file has mode 0644.
+func (lf LockFile) WriteLockfile(path string) (err error) {
 	data, err := json.MarshalIndent(lf, "", "  ")
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal lockfile: %w", err)
 	}
 
-	// Write the data to the file
-	_, err = f.Write(data)
-	return err
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temporary lockfile: %w", err)
+	}
+	tmpName := tmp.Name()
+
+	// Removes the temporary file on any failure; after a successful rename it no longer exists.
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()        // Already closed on most error paths; the second close error is irrelevant.
+			_ = os.Remove(tmpName) // Best effort cleanup; the original error is more useful to the caller.
+		}
+	}()
+
+	if err = tmp.Chmod(0o644); err != nil {
+		return fmt.Errorf("chmod temporary lockfile: %w", err)
+	}
+	if _, err = tmp.Write(data); err != nil {
+		return fmt.Errorf("write temporary lockfile: %w", err)
+	}
+	if err = tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temporary lockfile: %w", err)
+	}
+	if err = tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary lockfile: %w", err)
+	}
+	if err = os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename lockfile into place: %w", err)
+	}
+	return nil
 }
 
-// RemoveLockfile removes a lockfile from disk
+// RemoveLockfile removes a lockfile from disk. It returns ErrNoLockfile if the lockfile does not exist.
 func (lf LockFile) RemoveLockfile(lockfilePath string) error {
-	if _, err := os.Stat(lockfilePath); err != nil {
-		if os.IsNotExist(err) {
-			return errors.New("system is not locked")
+	if err := os.Remove(lockfilePath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrNoLockfile
 		}
 		return err
 	}
-	return os.Remove(lockfilePath)
+	return nil
 }
 
 // String implements the fmt.Stringer interface to provide a pretty-printed output.

@@ -1,34 +1,53 @@
+// Package controller holds the lock state of lockerd and runs the background loops that release a lock when one
+// of its unlock conditions is met.
 package controller
 
 import (
-	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/fsnotify/fsnotify"
 	"go.uber.org/zap"
+
 	"locker/internal/config"
 	"locker/internal/lock"
-	"os/exec"
-	"regexp"
-	"strings"
-	"time"
 )
 
-func NewLockController(configuration *config.Configuration, log *zap.Logger) LockController {
-	return &StandardLockController{
-		configuration: configuration,
-		log:           log,
-		pollInterval:  1 * time.Second,
-	}
-}
+// UnknownHolder is the user reported by Status while the system is held by an unreadable lockfile.
+const UnknownHolder = "unknown"
 
+// CorruptLockReason is the Reason reported by Status while the system is held by an unreadable lockfile. The
+// underlying error is logged rather than returned so that paths and parse details are not exposed to clients.
+const CorruptLockReason = "lockfile is unreadable; run 'locker unlock' as root to clear it"
+
+// LockController manages the lock state of the system.
 type LockController interface {
+	// Start restores any lock found on disk, resumes its background loops and starts following external changes
+	// to the lockfile. It is idempotent.
 	Start() error
+	// Stop halts all background loops and waits for them to exit. The lockfile is left on disk so the lock
+	// survives a daemon restart. It is idempotent.
 	Stop() error
+	// Lock takes the lock described by lf. It returns an error matching ErrAlreadyLocked if a lock is held in
+	// memory or a lockfile (valid or not) exists on disk.
 	Lock(lf *lock.LockFile) error
+	// Unlock releases the current lock. It returns ErrNotLocked if no lock is held.
 	Unlock() error
+	// Status returns the current lock status and a copy of the current lockfile, if any.
 	Status() (status lock.LockStatus, lf *lock.LockFile, err error)
+	// Authorize checks whether the caller may change the lock.
 	Authorize() error
+	// GetUserEmail looks up the email address of a user.
 	GetUserEmail(username string) (string, error)
 }
 
@@ -36,71 +55,568 @@ type LockController interface {
 var _ LockController = &StandardLockController{}
 
 // StandardLockController is the default implementation of the LockController interface.
+//
+// All lock state is guarded by mu. Lockfile I/O is done while holding mu so decisions cannot interleave; this is
+// safe because lock.ReadLockfile never blocks (no symlinks, non-blocking open, regular files only) and reads at most
+// lock.MaxLockfileSize bytes, and writes and removals are single bounded operations on a local file.
+//
+// All lock state is guarded by mu. The system is in one of three states: unlocked (lockfile and corrupt are both
+// nil), locked (lockfile is set) or held by an unreadable lockfile (corrupt is set). While Started, one directory
+// watcher follows external changes to the lockfile. Each valid lock additionally gets one processing loop,
+// identified by gen and cancelled through cancel.
 type StandardLockController struct {
-	running       bool
 	log           *zap.Logger
 	configuration *config.Configuration
-	lockfile      *lock.LockFile
+	now           Clock
+	sessions      SessionChecker
 	pollInterval  time.Duration
+
+	mu          sync.Mutex
+	lockfile    *lock.LockFile
+	corrupt     error
+	started     bool
+	stopping    bool
+	gen         uint64
+	cancel      context.CancelFunc
+	watchCancel context.CancelFunc
+
+	// wg tracks every background goroutine so Stop can wait for them.
+	wg sync.WaitGroup
 }
 
-// Start begins the lock controller's main loop.
+// NewLockController returns a LockController that stores its lockfile at configuration.LockFileLocation.
+// Optional dependencies are supplied as Options; by default it uses time.Now, NopSessionChecker and
+// DefaultPollInterval.
+func NewLockController(configuration *config.Configuration, log *zap.Logger, opts ...Option) LockController {
+	return newStandardLockController(configuration, log, opts...)
+}
+
+func newStandardLockController(configuration *config.Configuration, log *zap.Logger, opts ...Option) *StandardLockController {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	lc := &StandardLockController{
+		configuration: configuration,
+		log:           log,
+		now:           time.Now,
+		sessions:      NopSessionChecker{},
+		pollInterval:  DefaultPollInterval,
+	}
+	for _, opt := range opts {
+		opt(lc)
+	}
+	return lc
+}
+
+// Start restores a lock left on disk by a previous run of the daemon and starts watching the lockfile.
+//
+// The lockfile directory is created with mode 0755 if missing; Start fails if it is owned by anyone other than root
+// or the daemon's effective uid, or is writable by group or others.
+//
+// If the restored lock's UnlockTime has passed, the system is unlocked immediately; otherwise its processing loop
+// is resumed. An unreadable or untrusted lockfile is handled according to configuration.FailOpen: when true it is moved aside
+// to "<path>.corrupt-<timestamp>" and the system starts unlocked; when false it is left in place and the system
+// starts held by the unreadable lockfile until Unlock is called. Any other read error is returned and leaves the
+// controller unchanged.
 func (lc *StandardLockController) Start() error {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
 
-	lc.running = true
-
-	//TODO: Setup to watch the lockfile on disk so we can update our in-memory copy if changes are made
-	go lc.watchLockfile()
-	go lc.process()
-
+	if lc.started {
+		return nil
+	}
+	dir := filepath.Dir(lc.configuration.LockFileLocation)
+	if err := lock.EnsureLockDir(dir); err != nil {
+		return fmt.Errorf("lockfile directory %s must be owned by root (or the daemon user) and not writable by group or others: %w", dir, err)
+	}
+	if err := lc.restoreLocked(); err != nil {
+		return err
+	}
+	lc.startWatcherLocked()
+	lc.started = true
 	return nil
 }
 
-// Stop halts the lock controller's main loop.
+// Stop cancels the background loops and waits for them to exit. The lockfile stays on disk and is restored by the
+// next Start.
 func (lc *StandardLockController) Stop() error {
-
-	lc.running = false
-	return nil
-
-}
-
-// Lock writes the lockfile to disk and starts the lock controller.
-func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
-	lc.lockfile = lf
-	err := lf.WriteLockfile(lc.configuration.LockFileLocation)
-	if err != nil {
-		return err
-	}
-	return lc.Start()
-}
-
-// Unlock removes the lockfile from disk and stops the lock controller.
-func (lc *StandardLockController) Unlock() error {
-
-	if lc.lockfile == nil {
-		return errors.New("system is not locked")
-	}
-
-	err := lc.lockfile.RemoveLockfile(lc.configuration.LockFileLocation)
-	if err != nil {
-		return err
+	lc.mu.Lock()
+	lc.started = false
+	lc.stopping = true
+	lc.stopLoopsLocked()
+	if lc.watchCancel != nil {
+		lc.watchCancel()
+		lc.watchCancel = nil
 	}
 	lc.lockfile = nil
-	return lc.Stop()
+	lc.corrupt = nil
+	lc.mu.Unlock()
+
+	lc.wg.Wait()
+
+	lc.mu.Lock()
+	lc.stopping = false
+	lc.mu.Unlock()
+	return nil
 }
 
-// Status returns the current lock status and lockfile.
-func (lc *StandardLockController) Status() (status lock.LockStatus, lf *lock.LockFile, err error) {
-	if lc.lockfile == nil {
-		return lock.StatusUnlocked, nil, nil
+// Lock writes the lockfile to disk and starts the processing loop for it.
+//
+// Before writing, the lockfile on disk is checked as well as the in-memory state, so a lock created outside the
+// controller is adopted and refused rather than overwritten.
+func (lc *StandardLockController) Lock(lf *lock.LockFile) error {
+	if lf == nil {
+		return fmt.Errorf("%w: missing lockfile", ErrInvalidLock)
+	}
+	if lf.User == "" {
+		return fmt.Errorf("%w: missing user", ErrInvalidLock)
 	}
 
-	return lock.StatusLocked, lc.lockfile, nil
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+
+	if !lc.lockedLocked() {
+		if err := lc.adoptFromDiskLocked(); err != nil {
+			return err
+		}
+	}
+	if lc.corrupt != nil {
+		return &AlreadyLockedError{Corrupt: true}
+	}
+	if cur := lc.lockfile; cur != nil {
+		return &AlreadyLockedError{User: cur.User, UID: cur.UID, LockedAt: cur.LockedAt}
+	}
+
+	next := cloneLockfile(lf)
+	if err := next.WriteLockfile(lc.configuration.LockFileLocation); err != nil {
+		return fmt.Errorf("write lockfile: %w", err)
+	}
+	lc.lockfile = next
+	lc.startLoopsLocked()
+	return nil
+}
+
+// Unlock removes the lockfile from disk and stops the processing loop. An unreadable lockfile is moved aside to
+// "<path>.corrupt-<timestamp>" instead of being deleted.
+func (lc *StandardLockController) Unlock() error {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+
+	if !lc.lockedLocked() {
+		return ErrNotLocked
+	}
+	return lc.unlockLocked()
+}
+
+// Status returns the current lock status and a copy of the current lockfile. While the system is held by an
+// unreadable lockfile it reports StatusLocked with UnknownHolder and a Reason describing the problem.
+func (lc *StandardLockController) Status() (status lock.LockStatus, lf *lock.LockFile, err error) {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+
+	switch {
+	case lc.corrupt != nil:
+		return lock.StatusLocked, &lock.LockFile{
+			User:   UnknownHolder,
+			UID:    -1,
+			Reason: CorruptLockReason,
+		}, nil
+	case lc.lockfile != nil:
+		return lock.StatusLocked, cloneLockfile(lc.lockfile), nil
+	default:
+		return lock.StatusUnlocked, nil, nil
+	}
 }
 
 // Authorize checks if the user is authorized to unlock the system.
 func (lc *StandardLockController) Authorize() error {
 	return nil
+}
+
+// lockedLocked reports whether the system is held by a valid or an unreadable lockfile. The caller must hold lc.mu.
+func (lc *StandardLockController) lockedLocked() bool {
+	return lc.lockfile != nil || lc.corrupt != nil
+}
+
+// readLockfile reads the lockfile and treats one without a user (including JSON null) as corrupt. Untrusted
+// lockfiles (see lock.ErrUntrustedLockfile) wrap lock.ErrCorruptLockfile and are therefore handled as corrupt.
+func (lc *StandardLockController) readLockfile() (*lock.LockFile, error) {
+	path := lc.configuration.LockFileLocation
+	lf, err := lock.ReadLockfile(path)
+	if err != nil {
+		return nil, err
+	}
+	if lf.User == "" {
+		return nil, fmt.Errorf("%w: %s: missing user", lock.ErrCorruptLockfile, path)
+	}
+	return lf, nil
+}
+
+// adoptFromDiskLocked loads a lockfile that exists on disk into an unlocked controller. A valid lockfile becomes the
+// current lock and an unreadable one puts the controller in the corrupt state. A missing lockfile is not an error.
+// The caller must hold lc.mu.
+func (lc *StandardLockController) adoptFromDiskLocked() error {
+	lf, err := lc.readLockfile()
+	switch {
+	case err == nil:
+		lc.log.Warn("found a lockfile not tracked in memory; adopting it",
+			zap.String("lockfile", lc.configuration.LockFileLocation), zap.String("user", lf.User))
+		lc.lockfile = lf
+		lc.startLoopsLocked()
+		return nil
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case errors.Is(err, lock.ErrCorruptLockfile):
+		lc.log.Error("found an unreadable lockfile; the system stays locked until it is unlocked",
+			zap.String("lockfile", lc.configuration.LockFileLocation), zap.Error(err))
+		lc.corrupt = err
+		return nil
+	default:
+		return fmt.Errorf("read lockfile: %w", err)
+	}
+}
+
+// restoreLocked loads the lockfile from disk into memory during Start. On error the in-memory state is unchanged.
+// The caller must hold lc.mu.
+func (lc *StandardLockController) restoreLocked() error {
+	if lc.lockedLocked() {
+		// A lock taken before Start already reflects the file on disk.
+		return nil
+	}
+
+	path := lc.configuration.LockFileLocation
+	lf, err := lc.readLockfile()
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case errors.Is(err, lock.ErrCorruptLockfile):
+		if !lc.configuration.FailOpen {
+			lc.log.Error("lockfile is unreadable and fail_open is false; the system stays locked until it is unlocked",
+				zap.String("lockfile", path), zap.Error(err))
+			lc.corrupt = err
+			return nil
+		}
+		aside, merr := lc.moveAsideLocked()
+		if merr != nil {
+			return fmt.Errorf("move corrupt lockfile aside: %w (read error: %v)", merr, err)
+		}
+		lc.log.Error("lockfile is unreadable and fail_open is true; moved it aside and starting unlocked",
+			zap.String("lockfile", path), zap.String("moved_to", aside), zap.Error(err))
+		return nil
+	default:
+		return fmt.Errorf("restore lockfile: %w", err)
+	}
+
+	lc.lockfile = lf
+	if !lf.UnlockTime.IsZero() && !lc.now().Before(lf.UnlockTime) {
+		lc.log.Info("restored lock has expired; unlocking",
+			zap.String("user", lf.User), zap.Time("unlock_time", lf.UnlockTime))
+		err := lc.unlockLocked()
+		if err == nil {
+			return nil
+		}
+		// Keeps the lock and lets the processing loop retry, so memory and disk stay in agreement.
+		lc.log.Error("failed to unlock expired lock; retrying", zap.Error(err))
+	} else {
+		lc.log.Info("restored existing lock", zap.String("user", lf.User), zap.Int("uid", lf.UID))
+	}
+	lc.startLoopsLocked()
+	return nil
+}
+
+// moveAsideLocked renames the lockfile to "<path>.corrupt-<timestamp>" and returns the new path. The caller must
+// hold lc.mu.
+func (lc *StandardLockController) moveAsideLocked() (string, error) {
+	path := lc.configuration.LockFileLocation
+	aside := fmt.Sprintf("%s.corrupt-%s", path, lc.now().UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(path, aside); err != nil {
+		return "", err
+	}
+	return aside, nil
+}
+
+// unlockLocked removes (or, if unreadable, moves aside) the lockfile and clears the in-memory state. A lockfile
+// that is already gone is not an error. The caller must hold lc.mu and the system must be locked.
+func (lc *StandardLockController) unlockLocked() error {
+	if lc.corrupt != nil {
+		aside, err := lc.moveAsideLocked()
+		switch {
+		case err == nil:
+			lc.log.Info("moved unreadable lockfile aside", zap.String("moved_to", aside))
+		case errors.Is(err, fs.ErrNotExist):
+		default:
+			return fmt.Errorf("move corrupt lockfile aside: %w", err)
+		}
+		lc.corrupt = nil
+		return nil
+	}
+
+	err := lc.lockfile.RemoveLockfile(lc.configuration.LockFileLocation)
+	if err != nil && !errors.Is(err, lock.ErrNoLockfile) {
+		return fmt.Errorf("remove lockfile: %w", err)
+	}
+	lc.lockfile = nil
+	lc.stopLoopsLocked()
+	return nil
+}
+
+// startLoopsLocked replaces any running processing loop with one for the current lock. The caller must hold lc.mu.
+func (lc *StandardLockController) startLoopsLocked() {
+	lc.stopLoopsLocked()
+	if lc.stopping {
+		// The daemon is shutting down; the lock is on disk and is resumed by the next Start.
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	lc.cancel = cancel
+	lc.wg.Add(1)
+	go lc.process(ctx, lc.gen)
+}
+
+// stopLoopsLocked cancels the processing loop of the current lock, if any. It does not wait for it to exit. The
+// caller must hold lc.mu.
+func (lc *StandardLockController) stopLoopsLocked() {
+	lc.gen++
+	if lc.cancel != nil {
+		lc.cancel()
+		lc.cancel = nil
+	}
+}
+
+// startWatcherLocked starts the directory watcher that follows external changes to the lockfile for as long as the
+// controller is started, whether or not the system is locked. The caller must hold lc.mu.
+func (lc *StandardLockController) startWatcherLocked() {
+	watcher, err := lc.newWatcher()
+	if err != nil {
+		lc.log.Warn("failed to watch lockfile; external changes will not be detected",
+			zap.String("lockfile", lc.configuration.LockFileLocation), zap.Error(err))
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	lc.watchCancel = cancel
+	lc.wg.Add(1)
+	go lc.watchLockfile(ctx, watcher)
+}
+
+// process evaluates the unlock conditions of the lock started as generation gen every poll interval until the
+// lock is released or ctx is cancelled.
+func (lc *StandardLockController) process(ctx context.Context, gen uint64) {
+	defer lc.wg.Done()
+
+	ticker := time.NewTicker(lc.pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if done := lc.evaluate(ctx, gen); done {
+			return
+		}
+	}
+}
+
+// evaluate checks the unlock conditions once and unlocks the system if one is met. It returns true when the loop
+// for generation gen should exit.
+func (lc *StandardLockController) evaluate(ctx context.Context, gen uint64) bool {
+	lc.mu.Lock()
+	if lc.gen != gen || lc.lockfile == nil {
+		lc.mu.Unlock()
+		return true
+	}
+	snapshot := lc.lockfile
+	lc.mu.Unlock()
+
+	// The session checker may be slow, so the conditions are evaluated without holding the lock.
+	reason := lc.unlockReason(ctx, *snapshot)
+	if reason == "" {
+		return false
+	}
+
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.gen != gen || lc.lockfile == nil {
+		return true
+	}
+	if lc.lockfile != snapshot {
+		// The lockfile was replaced while the conditions were evaluated; re-evaluates on the next tick.
+		return false
+	}
+
+	lc.log.Info("unlocking system", zap.String("reason", reason), zap.String("user", snapshot.User))
+	if err := lc.unlockLocked(); err != nil {
+		lc.log.Error("failed to unlock system; retrying", zap.String("reason", reason), zap.Error(err))
+		return false
+	}
+	return true
+}
+
+// unlockReason returns why lf should be unlocked now, or an empty string if it should stay locked.
+func (lc *StandardLockController) unlockReason(ctx context.Context, lf lock.LockFile) string {
+	now := lc.now()
+
+	if !lf.UnlockTime.IsZero() && !now.Before(lf.UnlockTime) {
+		return "unlock time reached"
+	}
+
+	if lf.UnlockOnIdle > 0 {
+		since, err := lc.sessions.IdleSince(ctx, lf)
+		if err != nil {
+			lc.log.Warn("failed to check session idle time", zap.String("session", lf.Session), zap.Error(err))
+		} else if !since.IsZero() && now.Sub(since) >= lf.UnlockOnIdle {
+			return "idle time exceeded"
+		}
+	}
+
+	if lf.UnlockOnExit {
+		ended, err := lc.sessions.SessionEnded(ctx, lf)
+		if err != nil {
+			lc.log.Warn("failed to check session state", zap.String("session", lf.Session), zap.Error(err))
+		} else if ended {
+			return "session exited"
+		}
+	}
+
+	return ""
+}
+
+// newWatcher returns a watcher on the lockfile's directory. The directory is watched rather than the file because
+// WriteLockfile replaces the file by rename and an unlocked system has no file to watch.
+func (lc *StandardLockController) newWatcher() (*fsnotify.Watcher, error) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	if err := watcher.Add(filepath.Dir(lc.configuration.LockFileLocation)); err != nil {
+		if cerr := watcher.Close(); cerr != nil {
+			lc.log.Debug("failed to close lockfile watcher", zap.Error(cerr))
+		}
+		return nil, err
+	}
+	return watcher, nil
+}
+
+// watchLockfile follows external changes to the lockfile until ctx is cancelled. A created or rewritten lockfile is
+// adopted or reloaded; a removed lockfile is treated as an unlock.
+func (lc *StandardLockController) watchLockfile(ctx context.Context, watcher *fsnotify.Watcher) {
+	defer lc.wg.Done()
+	defer func() {
+		if err := watcher.Close(); err != nil {
+			lc.log.Debug("failed to close lockfile watcher", zap.Error(err))
+		}
+	}()
+
+	target := filepath.Clean(lc.configuration.LockFileLocation)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			if filepath.Clean(event.Name) != target {
+				continue
+			}
+			switch {
+			case event.Has(fsnotify.Create) || event.Has(fsnotify.Write):
+				lc.handleChanged()
+			case event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename):
+				lc.handleRemoved()
+			}
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			lc.log.Warn("lockfile watcher error", zap.Error(err))
+		}
+	}
+}
+
+// handleChanged brings the in-memory state in line with a lockfile that was created or modified on disk. The file
+// is read while holding lc.mu so the decision cannot interleave with Lock or Unlock.
+func (lc *StandardLockController) handleChanged() {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+
+	if !lc.started || lc.stopping {
+		// A Stop is in progress; adopting now would leave a lock without a processing loop.
+		return
+	}
+
+	path := lc.configuration.LockFileLocation
+	lf, err := lc.readLockfile()
+	if err != nil {
+		// A missing file is reported separately by a remove event, and an unreadable one may be mid-write by an
+		// external tool, so the current state is kept. Lock still refuses while the file exists.
+		if !errors.Is(err, fs.ErrNotExist) {
+			lc.log.Warn("failed to read changed lockfile; keeping current state",
+				zap.String("lockfile", path), zap.Error(err))
+		}
+		return
+	}
+
+	if lc.lockfile == nil {
+		lc.log.Info("lockfile created externally; adopting it", zap.String("lockfile", path), zap.String("user", lf.User))
+		lc.corrupt = nil
+		lc.lockfile = lf
+		lc.startLoopsLocked()
+		return
+	}
+	if lockfilesEqual(lc.lockfile, lf) {
+		// Our own write, or a no-op rewrite.
+		return
+	}
+	lc.lockfile = lf
+	lc.log.Info("lockfile modified externally; reloaded", zap.String("lockfile", path), zap.String("user", lf.User))
+}
+
+// handleRemoved clears the lock if the lockfile is really gone.
+func (lc *StandardLockController) handleRemoved() {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+
+	if !lc.started || lc.stopping {
+		return
+	}
+
+	if !lc.lockedLocked() {
+		return
+	}
+	path := lc.configuration.LockFileLocation
+	if _, err := os.Stat(path); err == nil {
+		// The file was replaced rather than removed.
+		return
+	}
+	lc.log.Info("lockfile removed externally; treating system as unlocked", zap.String("lockfile", path))
+	lc.lockfile = nil
+	lc.corrupt = nil
+	lc.stopLoopsLocked()
+}
+
+// lockfilesEqual reports whether a and b describe the same lock.
+func lockfilesEqual(a, b *lock.LockFile) bool {
+	return a.User == b.User && a.UID == b.UID && a.Reason == b.Reason && a.Email == b.Email &&
+		a.Session == b.Session && a.TTY == b.TTY && a.UnlockTime.Equal(b.UnlockTime) &&
+		a.UnlockOnExit == b.UnlockOnExit && a.UnlockOnIdle == b.UnlockOnIdle &&
+		slices.Equal(a.AllowedUsers, b.AllowedUsers) && slices.Equal(a.AllowedGroups, b.AllowedGroups) &&
+		a.LockedAt.Equal(b.LockedAt)
+}
+
+// cloneLockfile returns a deep copy of lf so callers cannot mutate controller state.
+func cloneLockfile(lf *lock.LockFile) *lock.LockFile {
+	cp := *lf
+	if lf.AllowedUsers != nil {
+		cp.AllowedUsers = append([]string(nil), lf.AllowedUsers...)
+	}
+	if lf.AllowedGroups != nil {
+		cp.AllowedGroups = append([]string(nil), lf.AllowedGroups...)
+	}
+	return &cp
 }
 
 // GetUserEmail attempts to obtain the user's email by invoking dbus-send.
@@ -143,183 +659,4 @@ func (lc *StandardLockController) GetUserEmail(userName string) (string, error) 
 	}
 
 	return "", fmt.Errorf("no valid email found in dbus-send output")
-}
-
-// IsSessionFinished checks if the session is still active.
-func (lc *StandardLockController) IsSessionFinished() bool {
-	// If no session is recorded, assume the session is over. This shouldn't happen
-	if lc.lockfile.Session == "" {
-		if lc.configuration.FailOpen {
-			lc.log.Debug("no session recorded. unlocking...",
-				zap.Bool("fail_open", true))
-			return true
-		} else {
-			lc.log.Warn("no session recorded. not unlocking...",
-				zap.Bool("fail_open", false))
-			return false
-		}
-	}
-
-	// Get the session status.
-	cmd := exec.Command("/usr/bin/loginctl", "list-sessions")
-	output, err := cmd.Output()
-	if err != nil {
-		// If there's an error, we assume the session is over.
-		lc.log.Debug("failed to list sessions. using fail_open condition...",
-			zap.Error(err),
-			zap.String("session", lc.lockfile.Session),
-			zap.Bool("fail_open", lc.configuration.FailOpen))
-		return lc.configuration.FailOpen
-	}
-
-	scanner := bufio.NewScanner(strings.NewReader(string(output)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		// Skip the header line.
-		if strings.HasPrefix(line, "SESSION") {
-			continue
-		}
-
-		// Split the line into fields.
-		// Example line:
-		// "240 1001 ben - pts/4 active no -"
-		fields := strings.Fields(line)
-		if len(fields) < 6 {
-			continue
-		}
-
-		sessionID := fields[0]
-		state := fields[5] // Expecting the state to be in the sixth column.
-
-		// If we find a matching session...
-		if sessionID == lc.lockfile.Session {
-			lc.log.Debug("found session in loginctl output",
-				zap.String("session", lc.lockfile.Session),
-				zap.String("session_id", sessionID),
-				zap.String("state", state))
-			// If the session is active, it's not over.
-			if state == "active" {
-				lc.log.Debug("session is active. not unlocking.")
-				return false
-			}
-			// Otherwise, it is over.
-			lc.log.Debug("session is not active. unlocking.")
-			return true
-		}
-	}
-
-	// If no matching session is found, assume it is over.
-	lc.log.Debug("session not found in loginctl output. unlocking.")
-	return true
-}
-
-// IdleExceeded checks if the idle time has been exceeded.
-func (lc *StandardLockController) IdleExceeded() bool {
-	//TODO: Implement idle time check
-	return false
-}
-
-// ExitDetected checks if the exit condition has been met.
-func (lc *StandardLockController) ExitDetected() bool {
-	//TODO: Implement exit detection
-	return false
-}
-
-// process is a goroutine that checks the lockfile for unlock conditions and unlocks the system if any are met.
-func (lc *StandardLockController) process() {
-
-	if lc.lockfile == nil {
-		lc.Stop()
-		return
-	}
-
-	// Exit early if all the conditional unlock options are disabled
-	if lc.lockfile.UnlockOnExit == false &&
-		lc.lockfile.UnlockTime.IsZero() &&
-		lc.lockfile.UnlockOnIdle == 0 {
-
-		// With no auto-unlock conditions there is no need to loop watching the lockfile
-		// we just set running to false and exit
-		lc.log.Debug("No unlock conditions are enabled, ending processing loop")
-		lc.running = false
-		return
-	}
-
-	for lc.running {
-
-		if !lc.lockfile.UnlockTime.IsZero() && time.Now().After(lc.lockfile.UnlockTime) {
-			lc.log.Info("Unlocking system due to unlock time condition")
-			lc.Unlock()
-		}
-
-		if lc.lockfile.UnlockOnIdle != 0 && lc.IdleExceeded() {
-			lc.log.Info("Unlocking system due to idle time condition")
-			lc.Unlock()
-		}
-
-		if lc.lockfile.UnlockOnExit && lc.ExitDetected() {
-			lc.log.Info("Unlocking system due to exit condition")
-			lc.Unlock()
-		}
-
-		time.Sleep(lc.pollInterval)
-	}
-}
-
-// watchLockfile is a goroutine that watches the lockfile for changes and updates the in-memory copy if there is a write
-// event. If the lockfile is removed, then the in-memory copy is cleared and the running flag is set to false.
-func (lc *StandardLockController) watchLockfile() {
-	lockfile := lc.configuration.LockFileLocation
-
-	// Create a new file watcher.
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		lc.log.Error("failed to create file watcher", zap.Error(err))
-		return
-	}
-	defer watcher.Close()
-
-	// Add the lockfile to the watcher.
-	if err := watcher.Add(lockfile); err != nil {
-		lc.log.Error("failed to add lockfile to watcher", zap.String("lockfile", lockfile), zap.Error(err))
-		return
-	}
-
-	lc.log.Info("Started watching lockfile", zap.String("lockfile", lockfile))
-
-	// Process events inline (assuming this function is already running in its own goroutine).
-	for {
-		select {
-		case event, ok := <-watcher.Events:
-			if !ok {
-				lc.log.Warn("watcher events channel closed")
-				return
-			}
-			lc.log.Info("lockfile event", zap.Any("event", event))
-			// For example, if the file is written to:
-			if event.Op&fsnotify.Write == fsnotify.Write {
-				lc.log.Info("lockfile was modified", zap.String("lockfile", lockfile))
-				lf, err := lock.ReadLockfile(lockfile)
-				if err != nil {
-					lc.log.Error("failed to read lockfile", zap.String("lockfile", lockfile), zap.Error(err))
-				} else {
-					lc.lockfile = lf
-					lc.log.Info("lockfile updated", zap.Any("lockfile", lc.lockfile))
-				}
-			}
-			// If the file is removed, then clear out the in-memory copy also
-			if event.Op&fsnotify.Remove == fsnotify.Remove {
-				lc.log.Info("lockfile was removed", zap.String("lockfile", lockfile))
-				lc.lockfile = nil
-				lc.running = false
-				return
-			}
-		case err, ok := <-watcher.Errors:
-			if !ok {
-				lc.log.Warn("watcher errors channel closed")
-				return
-			}
-			lc.log.Error("watcher error", zap.Error(err))
-		}
-	}
 }
