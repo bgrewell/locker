@@ -910,6 +910,95 @@ func TestLockRefusesExistingFileOnDisk(t *testing.T) {
 	}
 }
 
+// TestLockfileAppearingWhileUnlocked covers a lockfile written by something other than lockerd while lockerd runs
+// unlocked. The watcher only adopts readable lockfiles, but the PAM module enforces unreadable and untrusted ones
+// too, so Status must report them and root must be able to clear them.
+func TestLockfileAppearingWhileUnlocked(t *testing.T) {
+	errDenied := errors.New("denied")
+	tests := []struct {
+		name       string
+		content    string
+		mode       os.FileMode
+		wantUser   string
+		wantReason string
+		wantAside  bool
+	}{
+		{name: "garbage", content: "this is not a lockfile {", mode: 0o644, wantUser: UnknownHolder,
+			wantReason: CorruptLockReason, wantAside: true},
+		{name: "group writable", content: `{"user":"mallory","uid":1001}`, mode: 0o664, wantUser: UnknownHolder,
+			wantReason: CorruptLockReason, wantAside: true},
+		{name: "valid", content: `{"user":"dave","uid":1004,"reason":"external"}`, mode: 0o644, wantUser: "dave",
+			wantReason: "external"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			if err := h.lc.Start(); err != nil {
+				t.Fatalf("Start() error = %v", err)
+			}
+			if st, _ := h.status(t); st != lock.StatusUnlocked {
+				t.Fatalf("Status() before the write = %v, want unlocked", st)
+			}
+			writeMode(t, h.path, tt.content, tt.mode)
+
+			st, lf := h.status(t)
+			if st != lock.StatusLocked || lf.User != tt.wantUser || lf.Reason != tt.wantReason {
+				t.Fatalf("Status() = %v, %+v; want locked by %q (%q)", st, lf, tt.wantUser, tt.wantReason)
+			}
+
+			// A check that refuses keeps the lock, and an unreadable lockfile reaches the check as nil.
+			var seen *lock.LockFile
+			err := h.lc.UnlockIf(func(holder *lock.LockFile) error {
+				seen = holder
+				return errDenied
+			})
+			if !errors.Is(err, errDenied) {
+				t.Fatalf("UnlockIf(deny) error = %v, want errDenied", err)
+			}
+			if (seen == nil) != (tt.wantUser == UnknownHolder) {
+				t.Errorf("check saw holder %+v, want nil only for an unreadable lockfile", seen)
+			}
+			if !fileExists(h.path) {
+				t.Fatalf("lockfile removed by a refused unlock")
+			}
+
+			if err := h.lc.UnlockIf(nil); err != nil {
+				t.Fatalf("UnlockIf(nil) error = %v", err)
+			}
+			if fileExists(h.path) {
+				t.Errorf("lockfile still present after unlock")
+			}
+			if got := len(corruptCopies(t, h.path)) == 1; got != tt.wantAside {
+				t.Errorf("corrupt copy present = %v, want %v", got, tt.wantAside)
+			}
+			if st, _ := h.status(t); st != lock.StatusUnlocked {
+				t.Errorf("Status() after unlock = %v, want unlocked", st)
+			}
+		})
+	}
+}
+
+// TestUnlockNotLockedLeavesNoState checks that UnlockIf with no lockfile anywhere still reports ErrNotLocked
+// without running the check.
+func TestUnlockNotLockedLeavesNoState(t *testing.T) {
+	h := newHarness(t)
+	if err := h.lc.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	called := false
+	err := h.lc.UnlockIf(func(*lock.LockFile) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, ErrNotLocked) {
+		t.Fatalf("UnlockIf() error = %v, want ErrNotLocked", err)
+	}
+	if called {
+		t.Error("check called although nothing was locked")
+	}
+}
+
 func TestConcurrentLockUnlockStatus(t *testing.T) {
 	h := newHarness(t)
 	if err := h.lc.Start(); err != nil {
