@@ -84,6 +84,16 @@ Or use the shortcut scripts, which pass their arguments on to `locker lock` and 
 
 Flags go after the command (`locker lock -t 1h`, not `locker -t 1h lock`).
 
+The CLI talks to `lockerd` over the unix socket `/run/locker/lockerd.sock`, which is owned by `root` and the `locker` group with mode `0660`. lockerd identifies every caller from the socket's peer credentials, so the lock holder, session and terminal cannot be forged:
+
+| Command | Who may run it |
+|---|---|
+| `locker lock` | `root` and members of the `locker` group (`usermod -aG locker USER`, then log in again) |
+| `locker unlock` | The lock holder and `root`; only `root` can clear an unreadable lockfile |
+| `locker status` | Anyone who can connect to the socket |
+
+Unlocking on logout (the default) and `--idle-time-unlock` need `locker lock` to run inside your own login session. From cron, a service or another user's session (for example under `sudo`), use `--no-auto-unlock` without `--idle-time-unlock`, optionally with `--time-unlock` or `--until`. If the `locker` group does not exist, lockerd logs a warning and only `root` can use the CLI.
+
 ```text
 Commands:
   lock     Lock the system so that only you and the users you allow can log in
@@ -121,6 +131,7 @@ Exit codes:
 | 2 | Usage error, such as an unknown command or an invalid flag value |
 | 3 | The request failed, for example because the system is already locked |
 | 4 | `lockerd` could not be reached |
+| 5 | Permission denied: you are not `root` or in the `locker` group, or you tried to unlock someone else's lock |
 
 ### Lock/Unlock Examples
 

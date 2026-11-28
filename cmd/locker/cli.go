@@ -37,7 +37,8 @@ const exitCodeHelp = `Exit codes:
   1  status only: the system is locked
   2  usage error, such as an unknown command or an invalid flag value
   3  the request failed, for example because the system is already locked
-  4  lockerd could not be reached`
+  4  lockerd could not be reached
+  5  permission denied, for example not in the 'locker' group or not the lock holder`
 
 // connectFunc opens a connection to lockerd. It returns the client and a function that closes the connection.
 type connectFunc func(ctx context.Context) (api.LockerServiceClient, func() error, error)
@@ -47,7 +48,6 @@ type cli struct {
 	stdout  io.Writer
 	stderr  io.Writer
 	connect connectFunc
-	session sessionLookup
 	now     func() time.Time
 	timeout time.Duration
 	version stencil.VersionInfo
@@ -68,11 +68,6 @@ func withConnector(f connectFunc) option {
 	return func(c *cli) { c.connect = f }
 }
 
-// withSessionLookup sets the function used to find the caller's login session.
-func withSessionLookup(f sessionLookup) option {
-	return func(c *cli) { c.session = f }
-}
-
 // withClock sets the function used to get the current time.
 func withClock(now func() time.Time) option {
 	return func(c *cli) { c.now = now }
@@ -83,14 +78,13 @@ func withVersion(v stencil.VersionInfo) option {
 	return func(c *cli) { c.version = v }
 }
 
-// newCLI returns a cli that talks to lockerd at defaultAddress and writes to the process's stdout and stderr,
-// adjusted by opts.
+// newCLI returns a cli that talks to lockerd on its unix socket (defaultSocket, or LOCKER_SOCKET when set) and
+// writes to the process's stdout and stderr, adjusted by opts.
 func newCLI(opts ...option) *cli {
 	c := &cli{
 		stdout:  os.Stdout,
 		stderr:  os.Stderr,
-		connect: grpcConnector(defaultAddress),
-		session: getSessionStatus,
+		connect: grpcConnector(socketPath(os.Getenv)),
 		now:     time.Now,
 		timeout: defaultRPCTimeout,
 	}
