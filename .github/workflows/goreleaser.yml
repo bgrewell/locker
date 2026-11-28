@@ -11,24 +11,33 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # Build in AlmaLinux 8 (glibc 2.28) so that pam_locker.so loads on RHEL 8,
+    # Debian 10, Ubuntu 20.04 and newer. A module built against a newer glibc
+    # cannot be loaded there, and an unloadable "account required" module makes
+    # sshd refuse every login. The goreleaser build hook runs
+    # scripts/check-glibc.sh on the module and fails the release if it needs
+    # anything newer than GLIBC_2.28.
+    container:
+      image: almalinux:8
 
     steps:
+      - name: Install build dependencies
+        run: dnf install -y git gcc pam-devel binutils tar gzip findutils
+
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
-            fetch-depth: 0
+          fetch-depth: 0
+
+      - name: Mark the workspace as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: Install PAM development libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libpam0g-dev
-
-      - name: Install GoReleaser
+      - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
@@ -36,3 +45,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOCKER_MAX_GLIBC: '2.28'
+
+      - name: Show the glibc versions the released module needs
+        run: find dist -name pam_locker.so -exec objdump -T {} \; | grep -o 'GLIBC_[0-9.]*' | sort -u -V
