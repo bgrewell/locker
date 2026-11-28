@@ -79,6 +79,7 @@ type StandardLockController struct {
 	sessions      SessionChecker
 	pollInterval  time.Duration
 	bootID        lock.BootIDSource
+	runCommand    commandRunner
 
 	mu          sync.Mutex
 	lockfile    *lock.LockFile
@@ -116,6 +117,7 @@ func newStandardLockController(configuration *config.Configuration, log *zap.Log
 		sessions:      NopSessionChecker{},
 		pollInterval:  DefaultPollInterval,
 		bootID:        lock.ReadBootID,
+		runCommand:    runHelper,
 	}
 	for _, opt := range opts {
 		opt(lc)
@@ -841,13 +843,58 @@ func cloneLockfile(lf *lock.LockFile) *lock.LockFile {
 const EmailTimeout = 5 * time.Second
 
 // validEmailUser matches the user names GetUserEmail passes to dbus-send: letters, digits, underscores and
-// hyphens.
-var validEmailUser = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+// hyphens, not starting with a hyphen.
+var validEmailUser = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
+
+// infoPipeMissingMarkers are fragments of the dbus-send output that mean the SSSD InfoPipe service is not
+// available on this host, which is the normal case wherever SSSD (or its InfoPipe responder) is not installed.
+var infoPipeMissingMarkers = []string{
+	"org.freedesktop.DBus.Error.ServiceUnknown",
+	"sssd.infopipe was not provided",
+}
+
+// commandRunner runs the helper program name with args and returns its combined output. It is injectable so tests
+// can exercise the handling of the output without running the program.
+type commandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// runHelper is the default commandRunner. It resolves name in the fixed system directories of safeexec.Dirs, runs it
+// with a minimal environment and kills it when ctx ends.
+func runHelper(ctx context.Context, name string, args ...string) ([]byte, error) {
+	path, err := safeexec.Lookup(name)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C"}
+	cmd.WaitDelay = time.Second
+	return cmd.CombinedOutput()
+}
+
+// infoPipeMissing reports whether a failed dbus-send call, with error err and output output, failed only because
+// the SSSD InfoPipe service (or dbus-send itself) is not available.
+func infoPipeMissing(err error, output []byte) bool {
+	if errors.Is(err, safeexec.ErrNotFound) {
+		return true
+	}
+	for _, marker := range infoPipeMissingMarkers {
+		if strings.Contains(string(output), marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// emailReply matches the string values in a dbus-send reply, such as: string "someone@example.com".
+var emailReply = regexp.MustCompile(`string "([^"]+)"`)
 
 // GetUserEmail asks SSSD's InfoPipe for the mail attribute of userName with dbus-send and returns the first
 // address in the reply. lockerd runs as root, so dbus-send is run directly rather than through sudo, which would
 // also be blocked by the unit's NoNewPrivileges setting. dbus-send is resolved in the fixed system directories of
 // safeexec.Dirs and is killed when ctx ends or after EmailTimeout.
+//
+// A host without the InfoPipe service (or without dbus-send) and a user without a mail attribute are the normal
+// case on most systems: GetUserEmail logs them at debug level and returns an empty address and no error. Other
+// failures, such as a timeout or an unexpected D-Bus error, are returned.
 func (lc *StandardLockController) GetUserEmail(ctx context.Context, userName string) (string, error) {
 	if !validEmailUser.MatchString(userName) {
 		return "", errors.New("invalid username format")
@@ -855,14 +902,10 @@ func (lc *StandardLockController) GetUserEmail(ctx context.Context, userName str
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	path, err := safeexec.Lookup("dbus-send")
-	if err != nil {
-		return "", err
-	}
 	ctx, cancel := context.WithTimeout(ctx, EmailTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, path,
+	output, err := lc.runCommand(ctx, "dbus-send",
 		"--print-reply",
 		"--system",
 		"--dest=org.freedesktop.sssd.infopipe",
@@ -871,27 +914,24 @@ func (lc *StandardLockController) GetUserEmail(ctx context.Context, userName str
 		"string:"+userName,
 		"array:string:mail",
 	)
-	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C"}
-	cmd.WaitDelay = time.Second
-
-	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return "", fmt.Errorf("email lookup for %s did not finish: %w", userName, cerr)
+		}
+		if infoPipeMissing(err, output) {
+			lc.log.Debug("SSSD InfoPipe is not available; no email address", zap.String("user", userName),
+				zap.Error(err))
+			return "", nil
+		}
 		return "", fmt.Errorf("failed to run dbus-send command: %w; output: %s", err, output)
 	}
 
-	// Regex to find lines like: string "someone@example.com"
-	re := regexp.MustCompile(`string "([^"]+)"`)
-	matches := re.FindAllStringSubmatch(string(output), -1)
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no email found in dbus-send output")
-	}
-
-	// Return the first match that isn’t the literal "mail".
-	for _, m := range matches {
+	// Returns the first value that is not the attribute name "mail" itself.
+	for _, m := range emailReply.FindAllStringSubmatch(string(output), -1) {
 		if len(m) > 1 && strings.ToLower(m[1]) != "mail" {
 			return m[1], nil
 		}
 	}
-
-	return "", fmt.Errorf("no valid email found in dbus-send output")
+	lc.log.Debug("SSSD InfoPipe has no email address for the user", zap.String("user", userName))
+	return "", nil
 }

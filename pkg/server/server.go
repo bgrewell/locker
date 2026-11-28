@@ -405,7 +405,9 @@ func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRe
 
 	email, err := s.ctrl.GetUserEmail(ctx, target)
 	if err != nil {
-		return nil, s.toStatus("Email", err)
+		// A failed lookup only costs the lock its contact address, so it is a warning rather than an error.
+		s.log.Warn("email lookup failed", append(c.fields(), zap.String("username", target), zap.Error(err))...)
+		return nil, status.Error(codes.Internal, "internal error; see the lockerd log for details")
 	}
 
 	return &locker.EmailResponse{
