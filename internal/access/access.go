@@ -1,203 +1,317 @@
+// Package access decides whether a user may log in while the system is
+// locked and renders the notices shown to users at login.
+//
+// It is called from the PAM module, which runs inside sshd and login, so
+// nothing in this package may panic or write to stdout.
 package access
 
 import (
+	"errors"
 	"fmt"
-	"locker/internal/config"
-	"locker/internal/lock"
 	"os"
 	"os/user"
-	"strings"
 	"time"
+
+	"locker/internal/config"
+	"locker/internal/lock"
 )
 
-// LockNoticeData holds the dynamic data for the lock notice.
-type LockNoticeData struct {
-	LockedBy      string
-	AllowedUsers  []string
-	AllowedGroups []string
-	// UnlockTime is optional; if nil, the auto-unlock section is omitted.
-	UnlockTime *time.Time
-	// Email is optional; if provided, it will be used as the contact, otherwise LockedBy is used.
-	Email string
-	// Reason is optional; if provided, it will be included in the notice.
-	Reason string
+// DefaultLockFileLocation is the lockfile path used when the configuration
+// cannot be loaded or does not name one.
+const DefaultLockFileLocation = "/var/lock/locker.lock"
+
+// LockStateUnavailableMessage is shown to users who are denied access because
+// the lock state could not be read. The underlying error is only logged.
+const LockStateUnavailableMessage = "Access to this system is temporarily restricted because its lock " +
+	"state could not be verified. Please contact your system administrator."
+
+// ConfigLoader returns the locker configuration.
+type ConfigLoader func() (*config.Configuration, error)
+
+// LockfileReader reads and parses the lockfile at path. It returns an error
+// satisfying os.IsNotExist when there is no lockfile.
+type LockfileReader func(path string) (*lock.LockFile, error)
+
+// GroupChecker reports whether username is a member of group.
+type GroupChecker func(username, group string) (bool, error)
+
+// LogFunc records a diagnostic message. It must be safe to call from any
+// goroutine and must not write to stdout.
+type LogFunc func(format string, args ...any)
+
+// Checker evaluates access rules against the lock state. Its zero value is
+// not usable; create one with NewChecker.
+type Checker struct {
+	loadConfig   ConfigLoader
+	readLockfile LockfileReader
+	inGroup      GroupChecker
+	now          func() time.Time
+	logf         LogFunc
 }
 
-// generateDenyReason produces a lock notice message using template variables.
-func generateDenyReason(data LockNoticeData) (string, error) {
+// Option configures a Checker.
+type Option func(*Checker)
 
-	const header = `	
-┌────────────────────────────────────────────────────────────────────┐
-│                        SYSTEM LOCK NOTICE                          │
-├────────────────────────────────────────────────────────────────────┤`
-
-	const body = `
-│ This system is currently restricted to ensure exclusive access for │
-│ scheduled testing and/or maintenance. If you require access during │ 
-│ this lockout period please contact the lock holder for further     │
-│ assistance. <username>│
-│                                                                    │
-│ Locked by: <lockedBy>│
-│ Reason: <reason>│
-│                                                                    │`
-
-	const footer = `
-└────────────────────────────────────────────────────────────────────┘`
-
-	username := data.LockedBy
-	if data.Email != "" {
-		username += " (" + data.Email + ")"
+// WithConfigLoader sets the function used to load the configuration. It
+// defaults to config.ReadConfiguration.
+func WithConfigLoader(f ConfigLoader) Option {
+	return func(c *Checker) {
+		if f != nil {
+			c.loadConfig = f
+		}
 	}
-	username = username + strings.Repeat(" ", 55-len(username))
-	lockedBy := data.LockedBy + strings.Repeat(" ", 56-len(data.LockedBy))
-	reason := "-"
-	if data.Reason != "" {
-		reason = data.Reason
-	}
-	reason = reason + strings.Repeat(" ", 59-len(reason))
-	updatedBody := strings.Replace(body, "<lockedBy>", lockedBy, -1)
-	updatedBody = strings.Replace(updatedBody, "<username>", username, -1)
-	updatedBody = strings.Replace(updatedBody, "<reason>", reason, -1)
-
-	return header + updatedBody + footer, nil
 }
 
-// CheckAccess is used to determine if a user should be granted acccess to the system. It checks to see if the system
-// is locked and if it is not then it returns true (allows the normal authorization process to continue). If the system
-// is locked then it will check the access rules and return a result based on the rules.
-func CheckAccess(username string) (approved bool, reason string) {
+// WithLockfileReader sets the function used to read the lockfile. It
+// defaults to lock.ReadLockfile.
+func WithLockfileReader(f LockfileReader) Option {
+	return func(c *Checker) {
+		if f != nil {
+			c.readLockfile = f
+		}
+	}
+}
 
-	// Pull the lockfile data
-	var lf *lock.LockFile
-	var err error
-	cfg, _ := config.ReadConfiguration()
-	if cfg != nil {
-		lf, err = lock.ReadLockfile(cfg.LockFileLocation)
-		if os.IsNotExist(err) {
-			// If there is no lockfile then we can allow access
+// WithGroupChecker sets the function used to test group membership. It
+// defaults to UserInGroup.
+func WithGroupChecker(f GroupChecker) Option {
+	return func(c *Checker) {
+		if f != nil {
+			c.inGroup = f
+		}
+	}
+}
+
+// WithClock sets the function used to get the current time. It defaults to
+// time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(c *Checker) {
+		if now != nil {
+			c.now = now
+		}
+	}
+}
+
+// WithLogger sets the function that receives diagnostic messages, such as the
+// detail of an unreadable lockfile. By default messages are discarded.
+func WithLogger(f LogFunc) Option {
+	return func(c *Checker) {
+		if f != nil {
+			c.logf = f
+		}
+	}
+}
+
+// NewChecker returns a Checker configured by opts.
+func NewChecker(opts ...Option) *Checker {
+	c := &Checker{
+		loadConfig:   config.ReadConfiguration,
+		readLockfile: lock.ReadLockfile,
+		inGroup:      UserInGroup,
+		now:          time.Now,
+		logf:         func(string, ...any) {},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// fallbackConfig returns the configuration used when none can be loaded: the
+// lock is still enforced from the default lockfile, root always bypasses it,
+// and an unreadable lockfile denies everyone else.
+func fallbackConfig() *config.Configuration {
+	return &config.Configuration{
+		LockFileLocation: DefaultLockFileLocation,
+		FailOpen:         false,
+		BypassUsers:      []string{"root"},
+	}
+}
+
+// configuration loads the configuration, falling back to fallbackConfig when it
+// cannot be loaded.
+func (c *Checker) configuration() *config.Configuration {
+	cfg, err := c.loadConfig()
+	if err != nil || cfg == nil {
+		c.logf("failed to load configuration, using built-in defaults: %v", err)
+		return fallbackConfig()
+	}
+	if cfg.LockFileLocation == "" {
+		copied := *cfg
+		copied.LockFileLocation = DefaultLockFileLocation
+		cfg = &copied
+	}
+	return cfg
+}
+
+// CheckAccess determines whether username may log in. When the system is not
+// locked it returns true so that the normal authorisation process continues.
+// When it is locked it applies the access rules and, if access is denied,
+// returns a notice explaining why.
+//
+// Bypass users and groups are evaluated before the lockfile is read, so they
+// are never denied by an unreadable lockfile. For everyone else an unreadable
+// lockfile yields the configured FailOpen result together with
+// LockStateUnavailableMessage. A lock whose UnlockTime has passed is treated
+// as unlocked.
+func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logf("recovered from panic while checking access for %q: %v", username, r)
+			approved, reason = false, LockStateUnavailableMessage
+		}
+	}()
+
+	cfg := c.configuration()
+
+	if username != "" {
+		if contains(cfg.BypassUsers, username) {
 			return true, ""
 		}
-		if err != nil {
-			return cfg.FailOpen, fmt.Sprintf("failed to read lockfile: %v", err) //TODO: Add a default message
+		if c.inAnyGroup(username, cfg.BypassGroups) {
+			return true, ""
 		}
 	}
 
-	// Otherwise if the lockfile exists we need to see if the user is allowed to access the system
-	if lf.User == username {
+	lf, err := c.readLockfile(cfg.LockFileLocation)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, ""
+		}
+		c.logf("failed to read lockfile %s (fail_open=%t): %v", cfg.LockFileLocation, cfg.FailOpen, err)
+		if cfg.FailOpen {
+			return true, ""
+		}
+		return false, LockStateUnavailableMessage
+	}
+	if lf == nil || c.expired(lf) {
 		return true, ""
 	}
 
-	// Check if user is any of the bypass entries
-	for _, user := range cfg.BypassUsers {
-		if user == username {
+	if username != "" {
+		if lf.User == username || contains(lf.AllowedUsers, username) {
+			return true, ""
+		}
+		if c.inAnyGroup(username, lf.AllowedGroups) {
 			return true, ""
 		}
 	}
 
-	// Check if user is in any of the bypass groups
-	for _, group := range cfg.BypassGroups {
-		present, _ := UserInGroup(username, group)
-		if present {
-			return true, ""
-		}
-	}
-
-	// Check if the username is in the allowed users list
-	for _, user := range lf.AllowedUsers {
-		if user == username {
-			return true, ""
-		}
-	}
-
-	// Check if the user is a member of the allowed groups
-	for _, group := range lf.AllowedGroups {
-		present, _ := UserInGroup(username, group)
-		if present {
-			return true, ""
-		}
-	}
-
-	// Build the template data structure
 	data := LockNoticeData{
 		LockedBy:      lf.User,
 		AllowedUsers:  lf.AllowedUsers,
 		AllowedGroups: lf.AllowedGroups,
-		UnlockTime:    &lf.UnlockTime,
 		Email:         lf.Email,
 		Reason:        lf.Reason,
 	}
-
-	// Generate the deny reason
-	notice, err := generateDenyReason(data)
-	if err != nil {
-		return false, fmt.Sprintf("failed to generate deny reason: %v", err) //TODO: Add a default message if we failed to generate a dynamic message
+	if !lf.UnlockTime.IsZero() {
+		t := lf.UnlockTime
+		data.UnlockTime = &t
 	}
-
-	return false, notice
+	return false, RenderDenyNotice(data)
 }
 
-// CheckWarning is used to return a warning message to users that are authorized to use the system during the lock
-// to ensure that they are aware the system is currently locked.
-func CheckWarning() string {
+// CheckWarning returns the warning shown to users who are permitted to log in
+// while the system is locked, or an empty string when it is not locked. An
+// unreadable lockfile is logged and produces no warning.
+func (c *Checker) CheckWarning() (warning string) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logf("recovered from panic while building lock warning: %v", r)
+			warning = ""
+		}
+	}()
 
-	// Pull the lockfile data
-	var lf *lock.LockFile
-	var err error
-	cfg, _ := config.ReadConfiguration()
-	if cfg != nil {
-		lf, err = lock.ReadLockfile(cfg.LockFileLocation)
-		if os.IsNotExist(err) {
-			// If there is no lockfile then we don't need any warnings
-			return ""
+	cfg := c.configuration()
+	lf, err := c.readLockfile(cfg.LockFileLocation)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			c.logf("failed to read lockfile %s: %v", cfg.LockFileLocation, err)
+		}
+		return ""
+	}
+	if lf == nil || c.expired(lf) {
+		return ""
+	}
+	return RenderWarning(lf.User)
+}
+
+// expired reports whether lf has an UnlockTime that has already passed.
+func (c *Checker) expired(lf *lock.LockFile) bool {
+	return !lf.UnlockTime.IsZero() && !c.now().Before(lf.UnlockTime)
+}
+
+// inAnyGroup reports whether username belongs to any of groups. Lookup
+// errors are logged and treated as "not a member".
+func (c *Checker) inAnyGroup(username string, groups []string) bool {
+	for _, group := range groups {
+		present, err := c.inGroup(username, group)
+		if err != nil {
+			c.logf("failed to check whether %q is in group %q: %v", username, group, err)
+			continue
+		}
+		if present {
+			return true
 		}
 	}
-
-	if lf != nil {
-		warning := "\033[1;31m┌────────────────────────────────────────────────────────────────────┐\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;33m                        ADMIN WARNING                               \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m├────────────────────────────────────────────────────────────────────┤\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m WARNING: This system is currently locked.                          \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m Please be advised that the system is under a temporary lock.       \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m All critical operations and changes are restricted until the       \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m system is unlocked.                                                \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m                                                                    \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m Locked by: \033[1;32m<username>\033[0m\033[1;37m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m                                                                    \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m Proceed with extreme caution and contact the locking authority if  \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m│\033[0m\033[1;37m you believe immediate action is required.                          \033[0m\033[1;31m│\033[0m\n" +
-			"\033[1;31m└────────────────────────────────────────────────────────────────────┘\033[0m"
-
-		username := lf.User + strings.Repeat(" ", 56-len(lf.User))
-		warning = strings.Replace(warning, "<username>", username, -1)
-		return warning
-	}
-
-	return ""
+	return false
 }
 
-// UserInGroup returns true if the given user is a member of the specified group.
+// contains reports whether list holds s.
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckAccess determines whether username may log in using the default
+// configuration, lockfile reader and group lookup. See Checker.CheckAccess.
+func CheckAccess(username string) (approved bool, reason string) {
+	return NewChecker().CheckAccess(username)
+}
+
+// CheckWarning returns the lock warning using the default configuration and
+// lockfile reader. See Checker.CheckWarning.
+func CheckWarning() string {
+	return NewChecker().CheckWarning()
+}
+
+// UserInGroup reports whether userName is a member of groupName, through
+// either its primary or a supplementary group. A group that does not exist
+// has no members and is not an error; failing to look up the user or its
+// groups is.
 func UserInGroup(userName, groupName string) (bool, error) {
 	u, err := user.Lookup(userName)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("look up user %q: %w", userName, err)
 	}
 
-	// Get the list of group IDs for the user.
+	g, err := user.LookupGroup(groupName)
+	if err != nil {
+		var unknown user.UnknownGroupError
+		if errors.As(err, &unknown) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up group %q: %w", groupName, err)
+	}
+
+	if u.Gid == g.Gid {
+		return true, nil
+	}
+
 	groupIDs, err := u.GroupIds()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("list groups of user %q: %w", userName, err)
 	}
-
-	// Iterate over the user's groups.
 	for _, gid := range groupIDs {
-		g, err := user.LookupGroupId(gid)
-		if err != nil {
-			continue // skip groups we can't look up
-		}
-		if g.Name == groupName {
+		if gid == g.Gid {
 			return true, nil
 		}
 	}
-
 	return false, nil
 }
