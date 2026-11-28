@@ -154,7 +154,7 @@ A background service (`lockerd`) runs in the background and handles:
 
 The `locker` (or `lock` and `unlock`) commands allow users to:
 
-- **Lock**: Create a lock file at `/var/lock/locker.lock` containing metadata like the locking user, lock time, optional email, allowed users/groups, and more.
+- **Lock**: Create a lock file at `/var/lib/locker/locker.lock` containing metadata like the locking user, lock time, optional email, allowed users/groups, and more.
 - **Unlock**: Remove or expire the lock file.
 - **Status**: Check if a lock file exists and retrieve its details.
 
@@ -167,7 +167,7 @@ When another user attempts to log in under a locked system, the PAM module check
 **Locker** is designed for scenarios where you need to ensure uninterrupted system access for a single user or a specific set of users.
 
 1. **Locking**  
-   - When a user runs `locker lock`, Locker checks if another user has already locked the system. If locked, it denies the request. Otherwise, a lock file is created at `/var/lock/locker.lock` with details:
+   - When a user runs `locker lock`, Locker checks if another user has already locked the system. If locked, it denies the request. Otherwise, a lock file is created at `/var/lib/locker/locker.lock` with details:
      - Locking username  
      - Lock time and optional unlock time  
      - Allowed users/groups  

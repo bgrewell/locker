@@ -2,7 +2,7 @@ package config
 
 func ReadConfiguration() (*Configuration, error) {
 	return &Configuration{
-		LockFileLocation: "/var/lock/locker.lock",
+		LockFileLocation: "/var/lib/locker/locker.lock",
 		LogLevel:         "info",
 		FailOpen:         false,
 		GRPCAddress:      "localhost:5128",

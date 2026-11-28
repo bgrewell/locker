@@ -1,5 +1,5 @@
 ---
-lock_file_location: "/var/lib/locker.lock"
+lock_file_location: "/var/lib/locker/locker.lock"
 log_level: "info"
 fail_open: true
 grpc_address: "localhost:5128"
