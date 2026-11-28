@@ -104,11 +104,17 @@ func WithLogger(f LogFunc) Option {
 	}
 }
 
+// readTrustedLockfile reads the lockfile at path with the default trust
+// checks of lock.ReadLockfile.
+func readTrustedLockfile(path string) (*lock.LockFile, error) {
+	return lock.ReadLockfile(path)
+}
+
 // NewChecker returns a Checker configured by opts.
 func NewChecker(opts ...Option) *Checker {
 	c := &Checker{
 		loadConfig:   config.ReadConfiguration,
-		readLockfile: lock.ReadLockfile,
+		readLockfile: readTrustedLockfile,
 		inGroup:      UserInGroup,
 		now:          time.Now,
 		logf:         func(string, ...any) {},

@@ -363,7 +363,13 @@ func TestCheckAccessWithLockfileOnDisk(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "locker.lock")
+			dir := t.TempDir()
+			// Removes group/world write so the lockfile trust checks accept
+			// the directory regardless of the caller's umask.
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "locker.lock")
 			tt.setup(t, path)
 			c := NewChecker(
 				WithConfigLoader(func() (*config.Configuration, error) {
