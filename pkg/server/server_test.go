@@ -106,6 +106,9 @@ const (
 	pidRootInA   = 900 // root (sudo) in alice's session "3"
 	pidRootClose = 901 // root (sudo) in alice's closing session "6"
 	pidRootGone  = 902 // root (sudo) in a session logind no longer knows
+	pidRootDeskA = 903 // root (sudo) in alice's desktop terminal, under user@1000.service
+	pidRootMgr0  = 904 // root under its own user manager, user@0.service
+	pidRootBadMg = 905 // root whose user manager lookup fails
 )
 
 // errLookup is the infrastructure failure returned by the broken fakes.
@@ -156,6 +159,17 @@ func testIdentity() []Option {
 				return id, nil
 			}
 			return "", session.ErrNoSession
+		}),
+		WithManagerUID(func(_ context.Context, pid int32) (uint32, error) {
+			switch pid {
+			case pidRootDeskA:
+				return uidAlice, nil
+			case pidRootMgr0:
+				return uidRoot, nil
+			case pidRootBadMg:
+				return 0, errLookup
+			}
+			return 0, session.ErrNoSession
 		}),
 		// By default nobody has a session to fall back on; TestLockSession overrides this.
 		WithUserSession(func(_ context.Context, uid uint32) (string, error) {
@@ -242,9 +256,9 @@ func TestToStatus(t *testing.T) {
 
 func TestNewLockerServiceServerDefaults(t *testing.T) {
 	srv := NewLockerServiceServer(&fakeController{}, nil,
-		WithUserName(nil), WithGroups(nil), WithSessionOf(nil), WithSessionQuery(nil), WithUserSession(nil), WithLockerGroup(""),
+		WithUserName(nil), WithGroups(nil), WithSessionOf(nil), WithSessionQuery(nil), WithUserSession(nil), WithManagerUID(nil), WithLockerGroup(""),
 		WithClock(nil)).(*LockerServiceServerImpl)
-	if srv.userName == nil || srv.groups == nil || srv.sessionOf == nil || srv.querySession == nil || srv.userSession == nil || srv.now == nil {
+	if srv.userName == nil || srv.groups == nil || srv.sessionOf == nil || srv.querySession == nil || srv.userSession == nil || srv.managerUID == nil || srv.now == nil {
 		t.Fatal("nil options must not clear the defaults")
 	}
 	if srv.lockerGroup != DefaultLockerGroup {
@@ -425,6 +439,15 @@ func TestLockSession(t *testing.T) {
 		return []Option{WithUserSession(func(context.Context, uint32) (string, error) { return id, err })}
 	}
 	ambiguous := fmt.Errorf("%w: %w", session.ErrNoSession, session.ErrAmbiguousSession)
+	// fallbackFor answers the fallback lookup per uid; uids without an entry have no session.
+	fallbackFor := func(byUID map[uint32]string) []Option {
+		return []Option{WithUserSession(func(_ context.Context, uid uint32) (string, error) {
+			if id, ok := byUID[uid]; ok {
+				return id, nil
+			}
+			return "", fmt.Errorf("%w: uid %d", session.ErrNoSession, uid)
+		})}
+	}
 
 	tests := []struct {
 		name        string
@@ -464,6 +487,27 @@ func TestLockSession(t *testing.T) {
 			wantCode: codes.FailedPrecondition, wantMsg: "no login session could be determined"},
 		{name: "root fallback to another user's session", pid: pidCron, uid: uidRoot, req: onExit,
 			opts: fallback("3", nil), wantCode: codes.FailedPrecondition, wantMsg: "another user's session"},
+		{name: "sudo from a user's desktop terminal", pid: pidRootDeskA, uid: uidRoot, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidAlice: "3"}), wantSession: "3", wantTTY: "pts/1"},
+		{name: "sudo from a desktop terminal uses that user, not root", pid: pidRootDeskA, uid: uidRoot, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidRoot: "c1"}), wantCode: codes.FailedPrecondition,
+			wantMsg: "no login session could be determined"},
+		{name: "sudo from a desktop terminal, closing session", pid: pidRootDeskA, uid: uidRoot, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidAlice: "6"}), wantCode: codes.FailedPrecondition,
+			wantMsg: "your login session is closing"},
+		{name: "sudo from a desktop terminal, vanished session", pid: pidRootDeskA, uid: uidRoot, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidAlice: "7"}), wantCode: codes.FailedPrecondition,
+			wantMsg: "no login session could be determined"},
+		{name: "sudo from a desktop terminal, session of a third user", pid: pidRootDeskA, uid: uidRoot, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidAlice: "4"}), wantCode: codes.FailedPrecondition,
+			wantMsg: "another user's session"},
+		{name: "sudo from a desktop terminal, several sessions", pid: pidRootDeskA, uid: uidRoot, req: onExit,
+			opts: fallback("", ambiguous), wantCode: codes.FailedPrecondition, wantMsg: "you have several open"},
+		{name: "root under its own user manager", pid: pidRootMgr0, uid: uidRoot, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidRoot: "c1"}), wantSession: "c1", wantTTY: "tty1"},
+		{name: "root user manager lookup failure", pid: pidRootBadMg, uid: uidRoot, req: onExit, wantCode: codes.Internal},
+		{name: "non-root under another user's manager keeps its own fallback", pid: pidRootDeskA, uid: uidBob, req: onExit,
+			opts: fallbackFor(map[uint32]string{uidAlice: "3", uidBob: "4"}), wantSession: "4", wantTTY: "pts/2"},
 		{name: "no session, idle unlock", pid: pidCron, uid: uidAlice, req: idle,
 			wantCode: codes.FailedPrecondition, wantMsg: "--no-auto-unlock"},
 		{name: "no session, time unlock", pid: pidCron, uid: uidAlice, req: timed},

@@ -45,6 +45,7 @@ type LockerServiceServerImpl struct {
 	sessionOf    SessionOfFunc
 	querySession SessionQueryFunc
 	userSession  UserSessionFunc
+	managerUID   ManagerUIDFunc
 	lockerGroup  string
 }
 

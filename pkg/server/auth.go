@@ -38,6 +38,21 @@ type SessionQueryFunc func(ctx context.Context, id string) (session.Info, error)
 // returns an error wrapping session.ErrNoSession when there is none to choose.
 type UserSessionFunc func(ctx context.Context, uid uint32) (string, error)
 
+// ManagerUIDFunc returns the uid of the user service manager (user@<uid>.service) that process pid runs under. It
+// returns an error wrapping session.ErrNoSession when the process is not under one.
+type ManagerUIDFunc func(ctx context.Context, pid int32) (uint32, error)
+
+// WithManagerUID sets the function that finds the user manager a root caller's process runs under, used to pick
+// the session of "sudo locker lock" from a desktop terminal or tmux. A nil function is ignored. The default reads
+// the process's cgroup under /proc.
+func WithManagerUID(f ManagerUIDFunc) Option {
+	return func(s *LockerServiceServerImpl) {
+		if f != nil {
+			s.managerUID = f
+		}
+	}
+}
+
 // WithUserSession sets the function that picks a user's session when the caller's process is not in one. A nil
 // function is ignored. The default asks logind through session.New.
 func WithUserSession(f UserSessionFunc) Option {
@@ -109,6 +124,9 @@ func defaultIdentity(s *LockerServiceServerImpl) {
 	}
 	s.querySession = sessions.Query
 	s.userSession = sessions.UserSession
+	s.managerUID = func(_ context.Context, pid int32) (uint32, error) {
+		return session.ManagerUIDForPID(session.DefaultProcDir, int(pid))
+	}
 	s.lockerGroup = DefaultLockerGroup
 }
 
@@ -201,15 +219,30 @@ var errSessionClosing = errors.New("session is closing")
 // screen under the user manager, systemd-run --user), it falls back to logind's choice for c's uid: the display
 // session, or the only open session (see session.Checker.UserSession).
 //
-// The session must exist and must not be closing. It must belong to c's uid according to logind, with one
-// exception: root may use the session named by its own cgroup whoever owns it, so "sudo locker lock" from a user's
-// session can unlock when that session ends. The owner is logged on that path but not stored.
+// The session must exist and must not be closing. It must belong to c's uid according to logind, with exceptions
+// for root, so that "sudo locker lock" can unlock when the invoking user's session ends:
+//
+//   - root may use the session named by its own cgroup whoever owns it;
+//   - when root's cgroup names no session but runs under a user's service manager (user@<uid>.service, as in a
+//     desktop terminal or tmux), root gets the fallback session of that user, which must belong to that user.
+//
+// The owner is logged on those paths but not stored. Non-root callers always need a session of their own.
 func (s *LockerServiceServerImpl) callerSession(ctx context.Context, c caller) (id, tty string, err error) {
 	fromCgroup := true
+	owner := int(c.creds.UID) // the uid the session must belong to
 	id, err = s.sessionOf(ctx, c.creds.PID)
 	if errors.Is(err, session.ErrNoSession) {
 		fromCgroup = false
-		id, err = s.userSession(ctx, c.creds.UID)
+		target := c.creds.UID
+		if c.creds.IsRoot() {
+			if uid, merr := s.managerUID(ctx, c.creds.PID); merr == nil {
+				target = uid
+			} else if !errors.Is(merr, session.ErrNoSession) {
+				return "", "", merr
+			}
+		}
+		owner = int(target)
+		id, err = s.userSession(ctx, target)
 	}
 	if err != nil {
 		return "", "", err
@@ -227,12 +260,16 @@ func (s *LockerServiceServerImpl) callerSession(ctx context.Context, c caller) (
 	if info.State == "closing" {
 		return "", "", fmt.Errorf("%w: session %s", errSessionClosing, id)
 	}
-	if info.UID != int(c.creds.UID) {
-		if !c.creds.IsRoot() || !fromCgroup {
-			return "", "", fmt.Errorf("%w: session %s is owned by uid %d, not %d", errSessionNotOwned, id, info.UID, c.creds.UID)
-		}
+	switch {
+	case info.UID == int(c.creds.UID):
+	case c.creds.IsRoot() && fromCgroup:
 		s.log.Info("Lock RPC: root uses the session it runs in, owned by another user",
 			append(c.fields(), zap.String("session", id), zap.Int("session_owner_uid", info.UID))...)
+	case c.creds.IsRoot() && info.UID == owner:
+		s.log.Info("Lock RPC: root uses the session of the user whose service manager it runs under",
+			append(c.fields(), zap.String("session", id), zap.Int("session_owner_uid", info.UID))...)
+	default:
+		return "", "", fmt.Errorf("%w: session %s is owned by uid %d, not %d", errSessionNotOwned, id, info.UID, owner)
 	}
 	return id, info.TTY, nil
 }
