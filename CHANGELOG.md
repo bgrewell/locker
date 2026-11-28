@@ -24,6 +24,10 @@ before upgrading, and see [Upgrading from v0.1.x](README.md#upgrading-from-v01x)
   `root` may unlock, and only `root` may clear an unreadable lockfile; a user
   may only look up their own email address. The holder check is atomic with the
   release. (#2)
+- Every RPC needs an authenticated peer, including `Status` and `Authorize`.
+  `Authorize` is still a placeholder that reports every user as authorized (the
+  PAM module reads the lockfile itself and does not use it); it is now only
+  reachable by `root` and the `locker` group over the socket. (#2)
 - The lockfile moved out of the world-writable `/var/lock`, where any local user
   could plant a lockfile and lock everyone out, to the root-only
   `/var/lib/locker`. (#3)
@@ -162,6 +166,9 @@ before upgrading, and see [Upgrading from v0.1.x](README.md#upgrading-from-v01x)
   stderr. (#22)
 - Each CLI command waits up to 15 seconds for `lockerd`, and reports at once
   when the daemon is not running or the socket refuses the caller. (#2)
+- The CLI connects to `/run/locker/lockerd.sock`; the `LOCKER_SOCKET`
+  environment variable overrides the path. It exists for testing only, and
+  `lockerd`'s `socket_path` setting does not change where the CLI connects. (#2)
 - The CLI no longer runs `loginctl` itself; `lockerd` finds the caller's session
   from the caller's process. (#2)
 - Removed dead code: `internal/locker.go`, `pkg/locker.go`, `internal/pam`,
