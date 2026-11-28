@@ -5,6 +5,7 @@ package locker;
 option go_package = "github.com/bgrewell/locker/api;locker";
 
 import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
 
 // Request message for the Lock method.
 message LockRequest {
@@ -74,8 +75,12 @@ message StatusResponse {
   string reason = 8;
   string email = 9;
   bool unlock_on_exit = 10;
+  // Time remaining until the lock is automatically released; unset if no unlock time was requested.
   google.protobuf.Duration unlock_time = 11;
+  // Idle duration after which the lock is released; unset if idle unlocking is disabled.
   google.protobuf.Duration unlock_after_idle = 12;
+  // When the lock was taken.
+  google.protobuf.Timestamp locked_at = 13;
 }
 
 // Request message for the Authorize method.

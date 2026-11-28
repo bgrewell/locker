@@ -4,14 +4,19 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	locker "locker/api/go"
 	"locker/internal/lock"
+	"locker/internal/termtext"
 	"locker/pkg/controller"
 )
 
@@ -77,50 +82,150 @@ func (s *LockerServiceServerImpl) toStatus(rpc string, err error) error {
 	}
 }
 
+// maxListEntries caps how many allowed users or allowed groups a lock request may name. It keeps the lockfile
+// well under lock.MaxLockfileSize even when every entry is at its maximum length.
+const maxListEntries = 64
+
 // validateLockRequest checks the client-supplied fields that a lock cannot work without.
 func validateLockRequest(req *locker.LockRequest) error {
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "missing lock request")
 	}
-	if req.User == "" {
-		return status.Error(codes.InvalidArgument, "user is required")
-	}
 	if req.Uid < 0 {
 		return status.Errorf(codes.InvalidArgument, "uid must not be negative, got %d", req.Uid)
+	}
+	if req.UnlockTime.AsDuration() < 0 {
+		return status.Error(codes.InvalidArgument, "unlock time must not be negative")
+	}
+	if req.UnlockAfterIdle.AsDuration() < 0 {
+		return status.Error(codes.InvalidArgument, "idle unlock time must not be negative")
 	}
 	return nil
 }
 
-// Implement the Lock RPC. You can access fields from req to perform the actual lock.
+// sanitizedLock holds the text fields of a lock request after sanitising.
+type sanitizedLock struct {
+	user          string
+	reason        string
+	email         string
+	allowedUsers  []string
+	allowedGroups []string
+}
+
+// sanitizeLockRequest strips control characters from every text field of req, caps the free-text fields and
+// validates the names. The reason and email are truncated to termtext.MaxReasonRunes and termtext.MaxEmailRunes.
+// The user and every allowed user or group must be a non-empty name of at most termtext.MaxUserRunes runes once
+// sanitised; otherwise an InvalidArgument error is returned. Blank list entries are dropped.
+func sanitizeLockRequest(req *locker.LockRequest) (sanitizedLock, error) {
+	user, err := sanitizeName("user", req.User)
+	if err != nil {
+		return sanitizedLock{}, err
+	}
+	if user == "" {
+		return sanitizedLock{}, status.Error(codes.InvalidArgument, "user is required")
+	}
+	users, err := sanitizeNames("allowed user", req.AllowedUsers)
+	if err != nil {
+		return sanitizedLock{}, err
+	}
+	groups, err := sanitizeNames("allowed group", req.AllowedGroups)
+	if err != nil {
+		return sanitizedLock{}, err
+	}
+	return sanitizedLock{
+		user:          user,
+		reason:        strings.TrimSpace(termtext.Sanitize(req.Reason, termtext.MaxReasonRunes)),
+		email:         strings.TrimSpace(termtext.Sanitize(req.Email, termtext.MaxEmailRunes)),
+		allowedUsers:  users,
+		allowedGroups: groups,
+	}, nil
+}
+
+// sanitizeName sanitises a single user or group name. A blank input yields an empty name and no error. Input that
+// is not blank but sanitises to nothing, or that is longer than termtext.MaxUserRunes, is rejected with
+// InvalidArgument; kind names the field in the error message.
+func sanitizeName(kind, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil
+	}
+	clean := strings.TrimSpace(termtext.Sanitize(name, 0))
+	if clean == "" {
+		return "", status.Errorf(codes.InvalidArgument, "%s name contains only control characters", kind)
+	}
+	if n := utf8.RuneCountInString(clean); n > termtext.MaxUserRunes {
+		return "", status.Errorf(codes.InvalidArgument, "%s name is %d characters long, the limit is %d",
+			kind, n, termtext.MaxUserRunes)
+	}
+	return clean, nil
+}
+
+// sanitizeNames sanitises each entry of names with sanitizeName, dropping blank entries. It returns nil when no
+// entries remain and rejects lists longer than maxListEntries.
+func sanitizeNames(kind string, names []string) ([]string, error) {
+	if len(names) > maxListEntries {
+		return nil, status.Errorf(codes.InvalidArgument, "too many %ss: %d, the limit is %d",
+			kind, len(names), maxListEntries)
+	}
+	var out []string
+	for _, n := range names {
+		clean, err := sanitizeName(kind, n)
+		if err != nil {
+			return nil, err
+		}
+		if clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out, nil
+}
+
+// Lock validates and sanitises the request and asks the controller to take the lock. Every text field is
+// stripped of control characters and capped in length before it is stored, because it is later shown to other
+// users at login. Malformed requests are rejected with InvalidArgument.
 func (s *LockerServiceServerImpl) Lock(ctx context.Context, req *locker.LockRequest) (*locker.LockResponse, error) {
-	s.log.Info("Lock RPC called", zap.Any("request", req))
 	if err := validateLockRequest(req); err != nil {
+		s.log.Info("Lock RPC rejected", zap.Error(err))
 		return nil, err
 	}
+	clean, err := sanitizeLockRequest(req)
+	if err != nil {
+		s.log.Info("Lock RPC rejected", zap.Int32("uid", req.Uid), zap.Error(err))
+		return nil, err
+	}
+	s.log.Info("Lock RPC called",
+		zap.String("user", clean.user),
+		zap.Int32("uid", req.Uid),
+		zap.Int("allowed_users", len(clean.allowedUsers)),
+		zap.Int("allowed_groups", len(clean.allowedGroups)),
+		zap.Bool("unlock_on_exit", req.UnlockOnExit),
+		zap.Duration("unlock_time", req.UnlockTime.AsDuration()),
+		zap.Duration("unlock_after_idle", req.UnlockAfterIdle.AsDuration()),
+		zap.Int("reason_len", utf8.RuneCountInString(clean.reason)),
+	)
 
 	now := s.now()
 	unlockTime := time.Time{}
-	if req.UnlockTime != nil && req.UnlockTime.AsDuration() > 0 {
-		unlockTime = now.Add(req.UnlockTime.AsDuration())
+	if d := req.UnlockTime.AsDuration(); d > 0 {
+		unlockTime = now.Add(d)
 	}
 
 	lf := &lock.LockFile{
-		User:          req.User,
+		User:          clean.user,
 		UID:           int(req.Uid),
-		Reason:        req.Reason,
-		Email:         req.Email,
-		Session:       req.SessionId,
-		TTY:           req.Tty,
+		Reason:        clean.reason,
+		Email:         clean.email,
+		Session:       termtext.Sanitize(req.SessionId, termtext.MaxUserRunes),
+		TTY:           termtext.Sanitize(req.Tty, termtext.MaxUserRunes),
 		UnlockTime:    unlockTime,
 		UnlockOnExit:  req.UnlockOnExit,
 		UnlockOnIdle:  req.UnlockAfterIdle.AsDuration(),
-		AllowedUsers:  req.AllowedUsers,
-		AllowedGroups: req.AllowedGroups,
+		AllowedUsers:  clean.allowedUsers,
+		AllowedGroups: clean.allowedGroups,
 		LockedAt:      now,
 	}
 
-	err := s.ctrl.Lock(lf)
-	if err != nil {
+	if err := s.ctrl.Lock(lf); err != nil {
 		s.log.Info("Lock RPC refused", zap.Error(err))
 		return nil, s.toStatus("Lock", err)
 	}
@@ -147,41 +252,53 @@ func (s *LockerServiceServerImpl) Unlock(ctx context.Context, req *locker.Unlock
 	}, nil
 }
 
-// Implement Status. Return current status and details.
+// Status reports whether the system is locked and, if it is, every detail of the lock. UnlockTime is the time
+// remaining until the automatic unlock (never negative) and is unset when no unlock time was requested;
+// UnlockAfterIdle is unset when idle unlocking is disabled.
 func (s *LockerServiceServerImpl) Status(ctx context.Context, req *locker.StatusRequest) (*locker.StatusResponse, error) {
-	s.log.Info("Status RPC called")
-
 	lockStatus, lockfile, err := s.ctrl.Status()
 	if err != nil {
 		return nil, s.toStatus("Status", err)
 	}
 
-	s.log.Info("Status RPC called", zap.Any("lockStatus", lockStatus), zap.Any("lockfile", lockfile))
 	switch lockStatus {
 	case lock.StatusUnlocked:
-		return &locker.StatusResponse{
-			State: locker.StatusResponse_LockState(lockStatus),
-		}, nil
+		return &locker.StatusResponse{State: locker.StatusResponse_UNLOCKED}, nil
 	case lock.StatusLocked:
 		if lockfile == nil {
 			return nil, status.Error(codes.Internal, "controller reported locked without a lockfile")
 		}
-		return &locker.StatusResponse{
-			State:           locker.StatusResponse_LockState(lockStatus),
-			User:            lockfile.User,
-			Uid:             int32(lockfile.UID),
-			Tty:             lockfile.TTY,
-			SessionId:       lockfile.Session,
-			AllowedUsers:    lockfile.AllowedUsers,
-			AllowedGroups:   lockfile.AllowedGroups,
-			Reason:          lockfile.Reason,
-			UnlockOnExit:    lockfile.UnlockOnExit,
-			UnlockTime:      nil, //TODO: convert unlock time to a duration based on the time from now till unlock
-			UnlockAfterIdle: nil, // TODO: Populate with the UnlockAFterIdle value
-		}, nil
+		return s.lockedStatus(lockfile), nil
 	default:
 		return &locker.StatusResponse{State: locker.StatusResponse_UNKNOWN}, nil
 	}
+}
+
+// lockedStatus converts lf into a LOCKED status response, computing the remaining unlock time from the server
+// clock.
+func (s *LockerServiceServerImpl) lockedStatus(lf *lock.LockFile) *locker.StatusResponse {
+	resp := &locker.StatusResponse{
+		State:         locker.StatusResponse_LOCKED,
+		User:          lf.User,
+		Uid:           int32(lf.UID),
+		Tty:           lf.TTY,
+		SessionId:     lf.Session,
+		AllowedUsers:  lf.AllowedUsers,
+		AllowedGroups: lf.AllowedGroups,
+		Reason:        lf.Reason,
+		Email:         lf.Email,
+		UnlockOnExit:  lf.UnlockOnExit,
+	}
+	if !lf.UnlockTime.IsZero() {
+		resp.UnlockTime = durationpb.New(max(lf.UnlockTime.Sub(s.now()), 0))
+	}
+	if lf.UnlockOnIdle > 0 {
+		resp.UnlockAfterIdle = durationpb.New(lf.UnlockOnIdle)
+	}
+	if !lf.LockedAt.IsZero() {
+		resp.LockedAt = timestamppb.New(lf.LockedAt)
+	}
+	return resp
 }
 
 // Implement Authorize. Check if a given username is authorized.
@@ -201,6 +318,8 @@ func (s *LockerServiceServerImpl) Authorize(ctx context.Context, req *locker.Aut
 	}, nil
 }
 
+// Email returns the contact email address the controller knows for the requested user. Found is false when the
+// user has no address.
 func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRequest) (*locker.EmailResponse, error) {
 	s.log.Info("Email RPC called", zap.String("username", req.Username))
 
@@ -211,6 +330,6 @@ func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRe
 
 	return &locker.EmailResponse{
 		Email: email,
-		Found: true,
+		Found: email != "",
 	}, nil
 }

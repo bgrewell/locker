@@ -419,6 +419,9 @@ func TestCheckWarning(t *testing.T) {
 			if tt.want && !strings.Contains(got, "alice") {
 				t.Errorf("warning does not name the holder: %q", got)
 			}
+			if tt.want && !strings.Contains(got, "kernel testing") {
+				t.Errorf("warning does not show the reason: %q", got)
+			}
 			if tt.wantLog != "" && !strings.Contains(log.joined(), tt.wantLog) {
 				t.Errorf("logs %q do not contain %q", log.joined(), tt.wantLog)
 			}

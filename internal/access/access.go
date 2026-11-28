@@ -211,10 +211,18 @@ func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
 		}
 	}
 
+	return false, RenderDenyNotice(c.noticeData(lf))
+}
+
+// noticeData returns the notice data for lf, using the checker's clock as the
+// reference for relative times.
+func (c *Checker) noticeData(lf *lock.LockFile) LockNoticeData {
 	data := LockNoticeData{
 		LockedBy:      lf.User,
 		AllowedUsers:  lf.AllowedUsers,
 		AllowedGroups: lf.AllowedGroups,
+		UnlockOnExit:  lf.UnlockOnExit,
+		Now:           c.now(),
 		Email:         lf.Email,
 		Reason:        lf.Reason,
 	}
@@ -222,7 +230,11 @@ func (c *Checker) CheckAccess(username string) (approved bool, reason string) {
 		t := lf.UnlockTime
 		data.UnlockTime = &t
 	}
-	return false, RenderDenyNotice(data)
+	if !lf.LockedAt.IsZero() {
+		t := lf.LockedAt
+		data.LockedAt = &t
+	}
+	return data
 }
 
 // CheckWarning returns the warning shown to users who are permitted to log in
@@ -247,7 +259,7 @@ func (c *Checker) CheckWarning() (warning string) {
 	if lf == nil || c.expired(lf) {
 		return ""
 	}
-	return RenderWarning(lf.User)
+	return RenderWarning(c.noticeData(lf))
 }
 
 // expired reports whether lf has an UnlockTime that has already passed.

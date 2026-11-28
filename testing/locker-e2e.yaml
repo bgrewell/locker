@@ -96,9 +96,9 @@ tests:
     node: localhost
     type: execute
     options:
-      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no jim@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') locker -r test -u tom lock"
+      command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no jim@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') locker lock -r test -u tom"
       evaluate:
-        contains: "Lock acquired"
+        contains: "System locked."
         exit_code: 0
   - name: ssh to locker-test as disallowed user bob
     node: localhost
@@ -121,7 +121,7 @@ tests:
     options:
       command: "sshpass -p 'password123' ssh -tt -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o PubkeyAuthentication=no jim@$(lxc list --project default locker-test --format csv -c4 | awk '{print $1}') unlock"
       evaluate:
-        contains: "Lock released"
+        contains: "System unlocked."
         exit_code: 0
   - name: verify bob can again access the system
     node: localhost
