@@ -78,7 +78,7 @@ func (f *fakeController) Status() (lock.LockStatus, *lock.LockFile, error) {
 	return f.status, f.lockfile, f.statusErr
 }
 func (f *fakeController) Authorize() error { return nil }
-func (f *fakeController) GetUserEmail(user string) (string, error) {
+func (f *fakeController) GetUserEmail(_ context.Context, user string) (string, error) {
 	f.emailedFor = user
 	return f.email, f.emailErr
 }

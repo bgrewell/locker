@@ -396,7 +396,7 @@ func (s *LockerServiceServerImpl) Email(ctx context.Context, req *locker.EmailRe
 	}
 	s.log.Debug("Email RPC called", append(c.fields(), zap.String("username", target))...)
 
-	email, err := s.ctrl.GetUserEmail(target)
+	email, err := s.ctrl.GetUserEmail(ctx, target)
 	if err != nil {
 		return nil, s.toStatus("Email", err)
 	}

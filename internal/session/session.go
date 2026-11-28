@@ -24,9 +24,11 @@ import (
 	"time"
 
 	"locker/internal/lock"
+	"locker/internal/safeexec"
 )
 
-// DefaultLoginctl is the loginctl binary run by default. It is resolved through PATH.
+// DefaultLoginctl is the loginctl binary run by default. ExecRunner resolves it in the fixed system directories of
+// safeexec.Dirs.
 const DefaultLoginctl = "loginctl"
 
 // DefaultTimeout bounds each loginctl invocation.
@@ -175,12 +177,17 @@ func New(opts ...Option) *Checker {
 	return c
 }
 
-// ExecRunner runs a command directly, without a shell, with a minimal environment (PATH and LC_ALL=C, so error
-// messages are not translated). Once ctx is done, the process is killed and its output pipes are abandoned
+// ExecRunner runs a command directly, without a shell, with a minimal environment (the fixed safeexec.Path and
+// LC_ALL=C, so error messages are not translated). A name without a slash is resolved to an absolute path in
+// safeexec.Dirs, never through the daemon's own PATH. Once ctx is done, the process is killed and its output pipes are abandoned
 // after one second, so a child holding them open cannot block the caller.
 func ExecRunner(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
+	path, err := safeexec.Lookup(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C", "SYSTEMD_PAGER=", "SYSTEMD_COLORS=0"}
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut

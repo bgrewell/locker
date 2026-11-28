@@ -21,6 +21,7 @@ import (
 
 	"locker/internal/config"
 	"locker/internal/lock"
+	"locker/internal/safeexec"
 )
 
 // UnknownHolder is the user reported by Status while the system is held by an unreadable lockfile.
@@ -52,8 +53,8 @@ type LockController interface {
 	Status() (status lock.LockStatus, lf *lock.LockFile, err error)
 	// Authorize checks whether the caller may change the lock.
 	Authorize() error
-	// GetUserEmail looks up the email address of a user.
-	GetUserEmail(username string) (string, error)
+	// GetUserEmail looks up the email address of a user. It gives up when ctx ends.
+	GetUserEmail(ctx context.Context, username string) (string, error)
 }
 
 // Confirm that StandardLockController implements LockController
@@ -738,18 +739,32 @@ func cloneLockfile(lf *lock.LockFile) *lock.LockFile {
 	return &cp
 }
 
+// EmailTimeout bounds each email lookup.
+const EmailTimeout = 5 * time.Second
+
+// validEmailUser matches the user names GetUserEmail passes to dbus-send: letters, digits, underscores and
+// hyphens.
+var validEmailUser = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
 // GetUserEmail asks SSSD's InfoPipe for the mail attribute of userName with dbus-send and returns the first
 // address in the reply. lockerd runs as root, so dbus-send is run directly rather than through sudo, which would
-// also be blocked by the unit's NoNewPrivileges setting.
-func (lc *StandardLockController) GetUserEmail(userName string) (string, error) {
-
-	// Validate the username to allow only letters, digits, underscores, and hyphens.
-	validUser := regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	if !validUser.MatchString(userName) {
+// also be blocked by the unit's NoNewPrivileges setting. dbus-send is resolved in the fixed system directories of
+// safeexec.Dirs and is killed when ctx ends or after EmailTimeout.
+func (lc *StandardLockController) GetUserEmail(ctx context.Context, userName string) (string, error) {
+	if !validEmailUser.MatchString(userName) {
 		return "", errors.New("invalid username format")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	path, err := safeexec.Lookup("dbus-send")
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, EmailTimeout)
+	defer cancel()
 
-	cmd := exec.Command("dbus-send",
+	cmd := exec.CommandContext(ctx, path,
 		"--print-reply",
 		"--system",
 		"--dest=org.freedesktop.sssd.infopipe",
@@ -758,6 +773,8 @@ func (lc *StandardLockController) GetUserEmail(userName string) (string, error) 
 		"string:"+userName,
 		"array:string:mail",
 	)
+	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C"}
+	cmd.WaitDelay = time.Second
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

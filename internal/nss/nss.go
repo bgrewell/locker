@@ -2,8 +2,8 @@
 // SSSD or systemd-homed are found as well as those in /etc/passwd and /etc/group.
 //
 // lockerd is built without cgo, where the standard library's os/user package reads only /etc/passwd and
-// /etc/group. The Resolver therefore runs getent(1) and id(1), which go through NSS, without a shell and with a
-// minimal environment.
+// /etc/group. The Resolver therefore runs getent(1) and id(1), which go through NSS, without a shell, with a
+// minimal environment and from the fixed system directories of safeexec.Dirs.
 package nss
 
 import (
@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"locker/internal/safeexec"
 )
 
 // DefaultTimeout bounds each lookup.
@@ -60,8 +62,8 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
-// New returns a Resolver configured by opts. By default it runs getent and id, resolved through a fixed PATH,
-// with ExecRunner and bounds each lookup by DefaultTimeout.
+// New returns a Resolver configured by opts. By default it runs getent and id with ExecRunner, which resolves
+// them in safeexec.Dirs, and bounds each lookup by DefaultTimeout.
 func New(opts ...Option) *Resolver {
 	r := &Resolver{run: ExecRunner, timeout: DefaultTimeout, getent: "getent", id: "id"}
 	for _, opt := range opts {
@@ -72,10 +74,16 @@ func New(opts ...Option) *Resolver {
 	return r
 }
 
-// ExecRunner runs a command directly, without a shell, with a minimal environment (a fixed PATH and LC_ALL=C).
+// ExecRunner runs a command directly, without a shell, with a minimal environment (the fixed safeexec.Path and
+// LC_ALL=C). A name without a slash is resolved to an absolute path in safeexec.Dirs, never through the daemon's
+// own PATH.
 func ExecRunner(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+	path, err := safeexec.Lookup(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=" + safeexec.Path, "LC_ALL=C"}
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
