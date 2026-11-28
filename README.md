@@ -50,6 +50,13 @@ Please note that Locker is not intended to replace or enhance any native securit
 Locker runs on Linux with systemd and is released for `amd64`. Every install
 method needs root.
 
+Release builds need **glibc 2.28 or newer**: Debian 10+, Ubuntu 20.04+,
+RHEL/Rocky/AlmaLinux 8+ and current Fedora. They are built on AlmaLinux 8 so the
+PAM module loads there, and the release fails if the module needs anything newer.
+The installer also checks that the module loads on your system (`ldd`, plus a
+`dlopen` test when `python3` is available) before it touches PAM, because sshd
+refuses every login, root's included, when a `required` module cannot be loaded.
+
 ### Quick Install
 
     curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash
@@ -61,8 +68,12 @@ To install a specific release instead of the latest one:
 ### Verified Install
 
 The installer checks the release archive against the release's `checksums.txt`
-(SHA-256) before it installs anything. If you would rather read the script
-before running it, download it from the release first:
+(SHA-256) before it installs anything. `checksums.txt` comes from the same place
+as the archive, so this proves the download is complete and unmodified
+(integrity), not who published it (authenticity); signed releases are planned.
+The installer warns when `--base-url` or `LOCKER_RELEASE_BASE_URL` points it
+somewhere other than GitHub. If you would rather read the script before running
+it, download it from the release first:
 
     VERSION=v1.0.0
     curl -fsSLO https://github.com/bgrewell/locker/releases/download/$VERSION/locker_${VERSION#v}_linux_amd64.tar.gz
@@ -83,7 +94,10 @@ Building needs Go, a C compiler and the libpam headers
     make dist
     sudo build/dist/scripts/install.sh --from-dir build/dist
 
-This is also the way to install on architectures other than `amd64`.
+This is also the way to install on architectures other than `amd64` and on
+systems older than the release glibc floor. `make dist` builds against your
+system's glibc, so the module it produces only loads on systems with that glibc
+version or newer.
 
 ### What the Installer Does
 
@@ -92,12 +106,19 @@ In this order, stopping at the first error:
 1. Installs `locker` and `lockerd` to `/opt/locker/bin`, plus the `/usr/local/bin/locker`
    symlink and the `lock` and `unlock` shortcuts.
 2. Installs `pam_locker.so` into the PAM module directory (the one holding `pam_unix.so`)
-   and checks that it is a shared object exporting the PAM entry points.
-3. Installs `/etc/locker/config.yaml` (root, `0644`). An existing config is never
-   overwritten; the new default is written to `config.yaml.new` instead.
+   and checks that it is a shared object exporting the PAM entry points and that it
+   loads on this system.
+3. Installs `/etc/locker/config.yaml` (root, `0644`). An existing config is not
+   overwritten; the new default is written to `config.yaml.new` instead, and the
+   installer warns loudly if the existing file is not owned by root or is writable by
+   group or others, since lockerd and the PAM module then ignore it. The one exception
+   is a v0.1.x config (it has `grpc_address`), which v0.1.x never read and this version
+   rejects: it is moved to `config.yaml.v0-backup.<timestamp>` and replaced by the new
+   default. Re-apply any custom `bypass_users` or `bypass_groups` by hand.
 4. Creates `/var/lib/locker` (root, `0755`), where the lock file lives.
 5. Creates the `locker` system group.
-6. Installs, enables and starts `lockerd.service`, and checks that it is running.
+6. Installs, enables and starts `lockerd.service`, checks that it is still running a
+   couple of seconds later, and checks that its socket exists.
 7. Only then edits `/etc/pam.d/sshd`, after backing it up to
    `/etc/pam.d/sshd.locker-backup.<timestamp>`. It adds these two lines and verifies
    that each is present exactly once; if anything fails, the backup is restored:
@@ -105,12 +126,15 @@ In this order, stopping at the first error:
        account    required     pam_locker.so
        session    optional     pam_locker.so
 
-   The `account` line goes first in the account stack and enforces the lock. It must
+   The `account` line goes first in the account stack (an existing one is moved there)
+   and enforces the lock. It must
    be `required`: under `optional` or `sufficient`, an error in the module would let
    the login through. The `session` line goes after `@include common-session` and
    only shows a warning to users who may log in while the system is locked.
 
 Running the installer again upgrades in place and does not add the PAM lines twice.
+If `/etc/pam.d/sshd` is a symlink, the installer refuses to edit it; replace it with a
+regular file or use `--skip-pam` and add the lines yourself.
 Run `install.sh --help` for all options.
 
 > **Keep a root shell open.** After installing, open a new SSH session from another
@@ -142,6 +166,11 @@ file is backed up first), stops and disables `lockerd`, and removes the unit, th
 binaries, the shortcuts and the PAM module. It keeps `/etc/locker`,
 `/var/lib/locker` and the `locker` group; add `--purge` to remove the config and
 state, and `--remove-group` to delete the group. Running it again is safe.
+
+Symlinked files in `/etc/pam.d` are cleaned through the link. Vendor PAM
+directories such as `/usr/lib/pam.d` are not edited: if any file there still loads
+`pam_locker.so`, the uninstaller lists it and keeps the module so those services
+keep working.
 
 ### Locked Out?
 
