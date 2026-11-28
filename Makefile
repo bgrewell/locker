@@ -4,61 +4,100 @@ BUILD_DATE  ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "0000000")
 BRANCH      ?= $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 
-.PHONY: all clean proto install_protoc install_deps pam_locker install_dart test-e2e
+GO          ?= go
+CC          ?= cc
+DIST_DIR    ?= build/dist
+TOOLS_DIR   := $(CURDIR)/bin/tools
 
-all: proto locker lockerd pam_locker
+# Plugin versions that produced the checked-in api/go/*.pb.go files. Bump
+# them deliberately and regenerate with `make proto`.
+PROTOC_GEN_GO_VERSION      := v1.36.5
+PROTOC_GEN_GO_GRPC_VERSION := v1.5.1
+GOLANGCI_LINT_VERSION      := v2.14.0
 
-## 1) Install the required protoc plugins.
-install_protoc:
-	@echo "Installing protoc-gen-go and protoc-gen-go-grpc..."
-	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+LDFLAGS := -X 'main.version=$(VERSION)' \
+           -X 'main.builddate=$(BUILD_DATE)' \
+           -X 'main.commit=$(COMMIT)' \
+           -X 'main.branch=$(BRANCH)'
 
-## 2) Compile the protobuf file.
-proto: install_protoc
-	@echo "Compiling locker.proto..."
-	protoc --proto_path=api/. --go_out=paths=source_relative:api/go/ \
-	       --go-grpc_out=paths=source_relative:api/go/ locker.proto
+.PHONY: all locker lockerd pam_locker install_deps proto install_protoc \
+        test test-scripts lint lint-scripts dist clean install_dart test-e2e
 
-## 3) Build targets, injecting version information via -ldflags.
+## all: build the CLI, the daemon and the PAM module. No network, no sudo.
+all: locker lockerd pam_locker
+
 locker:
-	go build -ldflags \
-		"-X 'main.version=$(VERSION)' \
-		 -X 'main.builddate=$(BUILD_DATE)' \
-		 -X 'main.commit=$(COMMIT)' \
-		 -X 'main.branch=$(BRANCH)'" \
-		-o bin/locker cmd/locker/main.go
+	CGO_ENABLED=0 $(GO) build -ldflags "$(LDFLAGS)" -o bin/locker ./cmd/locker
 
 lockerd:
-	go build -ldflags \
-		"-X 'main.version=$(VERSION)' \
-		 -X 'main.builddate=$(BUILD_DATE)' \
-		 -X 'main.commit=$(COMMIT)' \
-		 -X 'main.branch=$(BRANCH)'" \
-		-o bin/lockerd cmd/lockerd/main.go
+	CGO_ENABLED=0 $(GO) build -ldflags "$(LDFLAGS)" -o bin/lockerd ./cmd/lockerd
 
-## 4) Ensure libpam0g-dev is installed, then build the module.
 pam_locker: install_deps
-	go build -buildmode=c-shared -o bin/pam_locker.so cmd/module/main.go
+	CGO_ENABLED=1 $(GO) build -buildmode=c-shared -ldflags "$(LDFLAGS)" -o bin/pam_locker.so ./cmd/module
 
-## 5) Check dependencies and install them if missing.
+## install_deps: check that the libpam headers are present (installs nothing).
 install_deps:
-	@dpkg -s libpam0g-dev >/dev/null 2>&1 || ( \
-		echo "Installing libpam0g-dev..." && \
-		sudo apt-get update && \
-		sudo apt-get install -y libpam0g-dev \
-	)
+	@printf '#include <security/pam_appl.h>\n#include <security/pam_modules.h>\n' | \
+		$(CC) -E -x c - >/dev/null 2>&1 || { \
+		echo "error: the libpam development headers were not found (or no C compiler is installed)." >&2; \
+		echo "Install them, then run make again:" >&2; \
+		echo "  Debian/Ubuntu: sudo apt-get install -y gcc libpam0g-dev" >&2; \
+		echo "  Fedora/RHEL:   sudo dnf install -y gcc pam-devel" >&2; \
+		exit 1; }
 
-## 6) Clean up binaries.
+## proto: regenerate api/go from api/locker.proto with the pinned plugins.
+proto: install_protoc
+	@command -v protoc >/dev/null 2>&1 || { \
+		echo "error: protoc is not installed (Debian/Ubuntu: sudo apt-get install -y protobuf-compiler)" >&2; \
+		exit 1; }
+	PATH="$(TOOLS_DIR):$$PATH" protoc --proto_path=api/. \
+		--go_out=paths=source_relative:api/go/ \
+		--go-grpc_out=paths=source_relative:api/go/ locker.proto
+
+install_protoc:
+	GOBIN="$(TOOLS_DIR)" $(GO) install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO_VERSION)
+	GOBIN="$(TOOLS_DIR)" $(GO) install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC_VERSION)
+
+## test: run the unit tests (including the install/uninstall script tests).
+test:
+	$(GO) test -race ./...
+
+## test-scripts: run only the install.sh/uninstall.sh tests.
+test-scripts:
+	$(GO) test -race -count=1 ./scripts/...
+
+## lint: run golangci-lint and, when available, shellcheck.
+lint: lint-scripts
+	$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./...
+
+lint-scripts:
+	@if command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck scripts/install.sh scripts/uninstall.sh; \
+	else \
+		echo "shellcheck not installed; skipping the shell script lint" >&2; \
+	fi
+
+## dist: stage a local install tree for `scripts/install.sh --from-dir $(DIST_DIR)`.
+dist: all
+	rm -rf $(DIST_DIR)
+	mkdir -p $(DIST_DIR)/service $(DIST_DIR)/config $(DIST_DIR)/scripts
+	install -m 0755 bin/locker bin/lockerd $(DIST_DIR)/
+	install -m 0644 bin/pam_locker.so $(DIST_DIR)/
+	install -m 0644 service/lockerd.service $(DIST_DIR)/service/
+	install -m 0644 config/config.yaml $(DIST_DIR)/config/
+	install -m 0755 scripts/install.sh scripts/uninstall.sh $(DIST_DIR)/scripts/
+	install -m 0644 LICENSE README.md $(DIST_DIR)/
+	@echo "Staged $(DIST_DIR). Install with: sudo $(DIST_DIR)/scripts/install.sh --from-dir $(DIST_DIR)"
+
 clean:
-	rm -f bin/locker bin/lockerd bin/pam_locker.so bin/pam_locker.h
+	rm -rf bin/ build/
 
-## 7) Install the 'dart' test tool for running E2E tests.
+## install_dart: install the 'dart' test tool for running E2E tests.
 install_dart:
 	@echo "Installing dart test tool..."
-	go install github.com/bgrewell/dart/cmd/dart@latest
+	$(GO) install github.com/bgrewell/dart/cmd/dart@latest
 
-## 8) Run end-to-end tests using dart.
+## test-e2e: run end-to-end tests using dart.
 test-e2e: install_dart
 	@echo "Running end-to-end tests..."
 	dart -c testing/locker-e2e.yaml
