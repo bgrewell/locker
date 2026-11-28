@@ -23,16 +23,6 @@ type LockNoticeData struct {
 	Reason string
 }
 
-func padLine(s string) string {
-	const width = 68 // inner width (adjust to match your border)
-	// Trim any trailing newline and pad with spaces
-	s = strings.TrimRight(s, "\n")
-	if len(s) > width {
-		s = s[:width]
-	}
-	return "│" + s + strings.Repeat(" ", width-len(s)) + "│"
-}
-
 // generateDenyReason produces a lock notice message using template variables.
 func generateDenyReason(data LockNoticeData) (string, error) {
 
