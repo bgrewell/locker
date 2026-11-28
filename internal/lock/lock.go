@@ -31,20 +31,34 @@ var ErrCorruptLockfile = errors.New("corrupt lockfile")
 // ErrNoLockfile is returned by RemoveLockfile when there is no lockfile to remove.
 var ErrNoLockfile = errors.New("system is not locked")
 
-// LockFile represents a lockfile on disk
+// LockFile is the lock held on the system, as stored in the lockfile. lockerd writes it and the PAM module reads
+// it at every login. It is stored as JSON; the field names below are part of the on-disk format.
 type LockFile struct {
-	User          string        `json:"user" yaml:"user"`
-	UID           int           `json:"uid" yaml:"uid"`
-	Reason        string        `json:"reason,omitempty" yaml:"reason,omitempty"`
-	Email         string        `json:"email,omitempty" yaml:"email,omitempty"`
-	Session       string        `json:"session,omitempty" yaml:"session,omitempty"`
-	TTY           string        `json:"tty,omitempty" yaml:"tty,omitempty"`
-	UnlockTime    time.Time     `json:"unlock_time,omitempty" yaml:"unlock_time,omitempty"`
-	UnlockOnExit  bool          `json:"unlock_on_exit" yaml:"unlock_on_exit"`
-	UnlockOnIdle  time.Duration `json:"unlock_on_idle,omitempty" yaml:"unlock_on_idle,omitempty"`
-	AllowedUsers  []string      `json:"allowed_users,omitempty" yaml:"allowed_users,omitempty"`
-	AllowedGroups []string      `json:"allowed_groups,omitempty" yaml:"allowed_groups,omitempty"`
-	LockedAt      time.Time     `json:"locked_at,omitempty" yaml:"locked_at,omitempty"`
+	// User is the name of the lock holder.
+	User string `json:"user" yaml:"user"`
+	// UID is the user ID of the lock holder.
+	UID int `json:"uid" yaml:"uid"`
+	// Reason is the free-text reason for the lock shown to refused users, or empty.
+	Reason string `json:"reason,omitempty" yaml:"reason,omitempty"`
+	// Email is the holder's contact address shown to refused users, or empty.
+	Email string `json:"email,omitempty" yaml:"email,omitempty"`
+	// Session is the logind session ID of the holder's login session, or empty if none was found.
+	Session string `json:"session,omitempty" yaml:"session,omitempty"`
+	// TTY is the holder's terminal relative to /dev, such as "pts/3", or empty.
+	TTY string `json:"tty,omitempty" yaml:"tty,omitempty"`
+	// UnlockTime is when the lock is released automatically, or the zero time for no time limit.
+	UnlockTime time.Time `json:"unlock_time,omitempty" yaml:"unlock_time,omitempty"`
+	// UnlockOnExit reports whether the lock is released when Session ends.
+	UnlockOnExit bool `json:"unlock_on_exit" yaml:"unlock_on_exit"`
+	// UnlockOnIdle is how long Session may be idle before the lock is released, or zero to disable it. It is
+	// stored as a number of nanoseconds.
+	UnlockOnIdle time.Duration `json:"unlock_on_idle,omitempty" yaml:"unlock_on_idle,omitempty"`
+	// AllowedUsers may log in while the lock is held, in addition to the holder and the bypass users.
+	AllowedUsers []string `json:"allowed_users,omitempty" yaml:"allowed_users,omitempty"`
+	// AllowedGroups lists groups whose members may log in while the lock is held.
+	AllowedGroups []string `json:"allowed_groups,omitempty" yaml:"allowed_groups,omitempty"`
+	// LockedAt is when the lock was taken. It is zero in lockfiles written before it was recorded.
+	LockedAt time.Time `json:"locked_at,omitempty" yaml:"locked_at,omitempty"`
 	// BootID identifies the boot during which the lock was taken (see ReadBootID). logind session IDs restart at
 	// every boot, so a session recorded during another boot is never the same session. It is empty in lockfiles
 	// written before it was recorded.

@@ -1,3 +1,12 @@
+// Command module is the pam_locker.so PAM module, built with -buildmode=c-shared.
+//
+// The account phase (pam_sm_acct_mgmt) refuses a login while the system is locked unless the user may log in,
+// and shows the refused user a notice explaining why. The session phase (pam_sm_open_session) shows users who
+// may log in a warning that the system is locked. The other entry points succeed without doing anything. The
+// decisions are made by internal/access, which reads the lockfile directly, so logins do not depend on lockerd.
+//
+// This package only converts between C and Go. Diagnostics go to syslog through internal/pamlog, and every entry
+// point recovers from panics so that the module never aborts the host process.
 package main
 
 /*
@@ -21,77 +30,16 @@ typedef cString *cStringArray;
 */
 import "C"
 import (
-	"fmt"
-	"log/syslog"
-	"sync"
 	"unsafe"
 
 	"locker/internal/access"
+	"locker/internal/pamlog"
 )
 
-// syslogTag identifies this module's messages in the system log.
-const syslogTag = "pam_locker"
-
-// moduleLogger sends module diagnostics to syslog. It never writes to the
-// host process's stdout or stderr, and silently discards messages when syslog
-// is unavailable. The syslog connection is only opened when the first message
-// is written, so PAM calls that log nothing never dial /dev/log.
-type moduleLogger struct {
-	mu     sync.Mutex
-	w      *syslog.Writer
-	dialed bool
-	debug  bool
-}
-
-// newLogger returns a logger for one PAM call. Debug messages are only
-// emitted when debug is true.
-func newLogger(debug bool) *moduleLogger {
-	return &moduleLogger{debug: debug}
-}
-
-// writer returns the syslog writer, opening it on first use. It returns nil
-// when syslog is unavailable; the dial is attempted at most once. The caller
-// must hold l.mu.
-func (l *moduleLogger) writer() *syslog.Writer {
-	if !l.dialed {
-		l.dialed = true
-		w, err := syslog.New(syslog.LOG_AUTHPRIV|syslog.LOG_NOTICE, syslogTag)
-		if err == nil {
-			l.w = w
-		}
-	}
-	return l.w
-}
-
-// Close releases the syslog connection if one was opened.
-func (l *moduleLogger) Close() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.w != nil {
-		_ = l.w.Close() // Nothing useful can be done if closing fails.
-		l.w = nil
-	}
-}
-
-// Warningf logs a message at warning priority.
-func (l *moduleLogger) Warningf(format string, args ...any) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if w := l.writer(); w != nil {
-		_ = w.Warning(fmt.Sprintf(format, args...)) // Logging is best effort.
-	}
-}
-
-// Debugf logs a message at debug priority when debugging is enabled.
-func (l *moduleLogger) Debugf(format string, args ...any) {
-	if !l.debug {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if w := l.writer(); w != nil {
-		_ = w.Debug(fmt.Sprintf(format, args...)) // Logging is best effort.
-	}
+// newLogger returns the syslog logger for one PAM call (see pamlog.Logger).
+// Debug messages are only emitted when debug is true.
+func newLogger(debug bool) *pamlog.Logger {
+	return pamlog.New(debug)
 }
 
 // recoverPanic converts a panic in an exported PAM function into
@@ -130,12 +78,7 @@ func getArgs(argc C.int, argv C.cStringArray) []string {
 
 // debugEnabled checks if the "debug" argument was passed.
 func debugEnabled(argc C.int, argv C.cStringArray) bool {
-	for _, arg := range getArgs(argc, argv) {
-		if arg == "debug" {
-			return true
-		}
-	}
-	return false
+	return pamlog.DebugEnabled(getArgs(argc, argv))
 }
 
 // sendMessage uses the PAM conversation function to send a message to the user.

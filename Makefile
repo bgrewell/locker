@@ -21,7 +21,7 @@ LDFLAGS := -X 'main.version=$(VERSION)' \
            -X 'main.branch=$(BRANCH)'
 
 .PHONY: all locker lockerd pam_locker install_deps proto install_protoc \
-        test test-scripts lint lint-scripts dist clean install_dart test-e2e
+        test test-scripts cover lint lint-scripts dist clean install_dart test-e2e
 
 ## all: build the CLI, the daemon and the PAM module. No network, no sudo.
 all: locker lockerd pam_locker
@@ -61,6 +61,15 @@ install_protoc:
 ## test: run the unit tests (including the install/uninstall script tests).
 test:
 	$(GO) test -race ./...
+
+## cover: run the unit tests with coverage. Prints each package's coverage and
+## the total, and writes build/coverage.out and build/coverage.html.
+cover:
+	mkdir -p build
+	$(GO) test -race -covermode=atomic -coverprofile=build/coverage.out ./...
+	$(GO) tool cover -func=build/coverage.out | tail -n 1
+	$(GO) tool cover -html=build/coverage.out -o build/coverage.html
+	@echo "Coverage report: build/coverage.html"
 
 ## test-scripts: run only the install.sh/uninstall.sh tests.
 test-scripts:
