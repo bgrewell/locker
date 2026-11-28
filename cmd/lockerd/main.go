@@ -236,6 +236,9 @@ func loadConfig(path string, explicit bool, getenv func(string) string) (*config
 	}
 
 	switch {
+	case config.IsWarning(loadErr):
+		log.Warn("configuration has deprecated settings, which are ignored; update the file",
+			zap.String("path", path), zap.Error(loadErr))
 	case loadErr != nil:
 		log.Error("failed to load configuration; using secure defaults", zap.String("path", path), zap.Error(loadErr))
 	case explicit && isNotExist(path):

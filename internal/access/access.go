@@ -49,6 +49,7 @@ type Checker struct {
 	inGroup      GroupChecker
 	now          func() time.Time
 	logf         LogFunc
+	debugf       LogFunc
 }
 
 // Option configures a Checker.
@@ -94,6 +95,17 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// WithDebugLogger sets the function that receives low-priority messages, such
+// as configuration warnings that lockerd already reports prominently. By
+// default they are discarded.
+func WithDebugLogger(f LogFunc) Option {
+	return func(c *Checker) {
+		if f != nil {
+			c.debugf = f
+		}
+	}
+}
+
 // WithLogger sets the function that receives diagnostic messages, such as the
 // detail of an unreadable lockfile. By default messages are discarded.
 func WithLogger(f LogFunc) Option {
@@ -118,6 +130,7 @@ func NewChecker(opts ...Option) *Checker {
 		inGroup:      UserInGroup,
 		now:          time.Now,
 		logf:         func(string, ...any) {},
+		debugf:       func(string, ...any) {},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -138,10 +151,14 @@ func fallbackConfig() *config.Configuration {
 // configuration loads the configuration. A loader error is logged; the
 // configuration returned alongside it (secure defaults for
 // config.ReadConfiguration) is still used, and fallbackConfig is used when
-// there is none.
+// there is none. A warning about deprecated settings (config.IsWarning) goes
+// to the debug logger, since it would otherwise be repeated on every login.
 func (c *Checker) configuration() *config.Configuration {
 	cfg, err := c.loadConfig()
-	if err != nil {
+	switch {
+	case config.IsWarning(err):
+		c.debugf("configuration warning: %v", err)
+	case err != nil:
 		c.logf("failed to load configuration, using built-in defaults: %v", err)
 	}
 	if cfg == nil {

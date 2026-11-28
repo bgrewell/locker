@@ -108,12 +108,17 @@ bypass_groups: [wheel]
 			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "log_level",
 		},
 		{
-			name: "removed grpc address", content: ptr("log_level: warn\ngrpc_address: \"localhost:5128\"\n"), opts: []Option{self},
-			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "line 2: grpc_address is no longer supported",
+			name: "deprecated grpc address keeps other keys", content: ptr("log_level: warn\ngrpc_address: \"localhost:5128\"\n"),
+			opts: []Option{self}, want: partial, wantErr: ErrDeprecatedConfig,
+			wantErrSubstr: "line 2: grpc_address is deprecated and ignored",
 		},
 		{
-			name: "removed grpc address names replacement", content: ptr("grpc_address: \"\"\n"), opts: []Option{self},
-			want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "replace it with socket_path (default /run/locker/lockerd.sock)",
+			name: "deprecated grpc address names replacement", content: ptr("grpc_address: \"\"\n"), opts: []Option{self},
+			want: Default(), wantErr: ErrDeprecatedConfig, wantErrSubstr: "set socket_path (default /run/locker/lockerd.sock)",
+		},
+		{
+			name: "deprecated key does not hide invalid values", content: ptr("grpc_address: x\nlog_level: loud\n"),
+			opts: []Option{self}, want: Default(), wantErr: ErrInvalidConfig, wantErrSubstr: "log_level",
 		},
 		{
 			name: "empty socket path", content: ptr("socket_path: \"\"\n"), opts: []Option{self},
@@ -264,9 +269,12 @@ func TestShippedConfigMatchesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
-	got, err := parse(data)
+	got, warnings, err := parse(data)
 	if err != nil {
 		t.Fatalf("parse() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("shipped config has warnings: %q", warnings)
 	}
 	if !reflect.DeepEqual(got, Default()) {
 		t.Errorf("shipped config = %+v, want Default() = %+v", got, Default())

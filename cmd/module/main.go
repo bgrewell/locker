@@ -228,7 +228,7 @@ func pam_sm_acct_mgmt(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.cStr
 	username := C.GoString(pUsername)
 
 	// Check access policy.
-	checker := access.NewChecker(access.WithLogger(log.Warningf))
+	checker := access.NewChecker(access.WithLogger(log.Warningf), access.WithDebugLogger(log.Debugf))
 	approved, reason := checker.CheckAccess(username)
 	if approved {
 		log.Debugf("access granted to %q", username)
@@ -274,7 +274,7 @@ func pam_sm_open_session(pamh *C.pam_handle_t, flags C.int, argc C.int, argv C.c
 
 	log.Debugf("pam_sm_open_session has been called")
 
-	checker := access.NewChecker(access.WithLogger(log.Warningf))
+	checker := access.NewChecker(access.WithLogger(log.Warningf), access.WithDebugLogger(log.Debugf))
 	if warning := checker.CheckWarning(); warning != "" {
 		if rc := sendMessage(pamh, warning); rc != C.PAM_SUCCESS {
 			log.Warningf("failed to send lock warning: %d", int(rc))

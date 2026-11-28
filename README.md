@@ -224,7 +224,7 @@ The file must be a regular file (not a symlink) owned by root, not writable by g
 
 The shipped [`config/config.yaml`](config/config.yaml) sets exactly these defaults.
 
-`grpc_address` is no longer accepted: lockerd no longer listens on TCP. A file that still sets it is rejected with an error naming its replacement, `socket_path`, and the defaults apply until the key is removed.
+`grpc_address` is deprecated: lockerd no longer listens on TCP. A file that still sets it loads normally, with every other key applied; the key is ignored and lockerd logs a warning naming its replacement, `socket_path` (the PAM module logs it at debug level). Remove the key to silence the warning.
 
 ---
 

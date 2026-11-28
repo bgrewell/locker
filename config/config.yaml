@@ -17,7 +17,7 @@ fail_open: false
 
 # Absolute path of the unix socket lockerd listens on. lockerd makes it owned by root and the locker group with
 # mode 0660, so only root and members of the locker group can use the locker CLI. The CLI always connects to
-# /run/locker/lockerd.sock. This key replaces grpc_address, which is no longer accepted.
+# /run/locker/lockerd.sock. This key replaces grpc_address, which is ignored.
 socket_path: "/run/locker/lockerd.sock"
 
 # Users who may always log in, even when the system is locked. root is always allowed in addition to this list,
