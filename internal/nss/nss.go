@@ -25,6 +25,10 @@ const DefaultTimeout = 5 * time.Second
 // ErrNotFound is returned (wrapped) when NSS knows no such user or group.
 var ErrNotFound = errors.New("not found")
 
+// ErrIdentityMismatch is returned (wrapped) by UserName and GroupNames when a user's name does not resolve back to
+// the same uid.
+var ErrIdentityMismatch = errors.New("user name does not resolve back to the same uid")
+
 // getentNotFound is the exit status getent uses when a key is not found.
 const getentNotFound = 2
 
@@ -103,6 +107,10 @@ func ExitCode(err error) int {
 
 // UserName returns the name of the user with ID uid. It returns an error wrapping ErrNotFound when NSS knows no
 // such user.
+//
+// The name is then looked up again and must resolve back to uid; otherwise an error wrapping
+// ErrIdentityMismatch is returned. This keeps a name that NSS maps to another account (duplicate entries across
+// sources, or a numeric-looking name) from being recorded as a lock holder or passed to id(1).
 func (r *Resolver) UserName(ctx context.Context, uid uint32) (string, error) {
 	key := strconv.FormatUint(uint64(uid), 10)
 	fields, err := r.getentEntry(ctx, "passwd", key)
@@ -112,7 +120,25 @@ func (r *Resolver) UserName(ctx context.Context, uid uint32) (string, error) {
 	if len(fields) < 3 || fields[0] == "" || fields[2] != key {
 		return "", fmt.Errorf("getent passwd %s: unexpected entry", key)
 	}
-	return fields[0], nil
+	name := fields[0]
+	if !validName(name) {
+		return "", fmt.Errorf("%w: uid %d has the unusable name %q", ErrIdentityMismatch, uid, name)
+	}
+	back, err := r.getentEntry(ctx, "passwd", name)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", fmt.Errorf("%w: uid %d is named %q, but that name does not resolve", ErrIdentityMismatch, uid, name)
+		}
+		return "", err
+	}
+	if len(back) < 3 || back[0] != name || back[2] != key {
+		got := "?"
+		if len(back) >= 3 {
+			got = back[2]
+		}
+		return "", fmt.Errorf("%w: uid %d is named %q, but that name resolves to uid %s", ErrIdentityMismatch, uid, name, got)
+	}
+	return name, nil
 }
 
 // GroupID returns the ID of the group named name. It returns an error wrapping ErrNotFound when NSS knows no such
@@ -181,8 +207,8 @@ func commandError(what string, err error, stderr []byte) error {
 	return fmt.Errorf("%s: %w", what, err)
 }
 
-// validName reports whether name can be passed to getent as a group name: not empty, not starting with a dash
-// and free of separators and control characters.
+// validName reports whether name can be passed to getent or id as a user or group name: not empty, not starting
+// with a dash and free of separators and control characters.
 func validName(name string) bool {
 	if name == "" || strings.HasPrefix(name, "-") || len(name) > 256 {
 		return false

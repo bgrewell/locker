@@ -41,7 +41,18 @@ func newFake() *fakeRunner {
 	return &fakeRunner{
 		out: map[string]string{
 			"getent passwd -- 1000":  "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
+			"getent passwd -- alice": "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
 			"getent passwd -- 0":     "root:x:0:0:root:/root:/bin/bash\n",
+			"getent passwd -- root":  "root:x:0:0:root:/root:/bin/bash\n",
+			// uid 1800 is named "dup", but "dup" resolves to another account (duplicate across NSS sources).
+			"getent passwd -- 1800": "dup:x:1800:1800::/home/dup:/bin/sh\n",
+			"getent passwd -- dup":  "dup:x:1801:1801::/home/dup2:/bin/sh\n",
+			// uid 1900 is named "1000", which resolves as alice's uid.
+			"getent passwd -- 1900": "1000:x:1900:1900::/:/bin/sh\n",
+			// uid 1950 is named "ghost", which does not resolve back at all.
+			"getent passwd -- 1950": "ghost:x:1950:1950::/:/bin/sh\n",
+			// uid 1960 has a name that could be taken for an option.
+			"getent passwd -- 1960":  "-rf:x:1960:1960::/:/bin/sh\n",
 			"getent passwd -- 1500":  "mallory:x:1501:1501::/home/m:/bin/sh\n",
 			"getent passwd -- 1600":  "\n",
 			"getent group -- locker": "locker:x:998:alice,bob\n",
@@ -70,6 +81,10 @@ func TestUserName(t *testing.T) {
 		{name: "mismatched uid", uid: 1500, anyErr: true},
 		{name: "empty output", uid: 1600, wantErr: ErrNotFound},
 		{name: "getent failure", uid: 1700, anyErr: true},
+		{name: "name resolves to another uid", uid: 1800, wantErr: ErrIdentityMismatch},
+		{name: "numeric name resolves elsewhere", uid: 1900, wantErr: ErrIdentityMismatch},
+		{name: "name does not resolve back", uid: 1950, wantErr: ErrIdentityMismatch},
+		{name: "option-like name", uid: 1960, wantErr: ErrIdentityMismatch},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -124,6 +139,7 @@ func TestGroupNames(t *testing.T) {
 		{name: "member", uid: 1000, want: []string{"alice", "sudo", "locker"}},
 		{name: "unknown user", uid: 4242, wantErr: ErrNotFound},
 		{name: "no groups", uid: 0, anyErr: true},
+		{name: "identity mismatch never reaches id", uid: 1800, wantErr: ErrIdentityMismatch},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

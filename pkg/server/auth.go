@@ -139,6 +139,11 @@ func (s *LockerServiceServerImpl) identify(ctx context.Context, rpc string) (cal
 	case err == nil, errors.Is(err, nss.ErrNotFound):
 		s.log.Warn(rpc+" RPC refused: the caller has no user account", c.fields()...)
 		return c, status.Errorf(codes.PermissionDenied, "uid %d has no user account", creds.UID)
+	case errors.Is(err, nss.ErrIdentityMismatch):
+		s.log.Warn(rpc+" RPC refused: the caller's user name does not resolve back to its uid",
+			append(c.fields(), zap.Error(err))...)
+		return c, status.Errorf(codes.PermissionDenied,
+			"the account of uid %d is ambiguous in the user database; ask an administrator to check it", creds.UID)
 	default:
 		return c, s.toStatus(rpc, fmt.Errorf("look up user of uid %d: %w", creds.UID, err))
 	}
@@ -150,6 +155,12 @@ func (s *LockerServiceServerImpl) requireLocker(ctx context.Context, c caller) e
 		return nil
 	}
 	groups, err := s.groups(ctx, c.creds.UID)
+	if errors.Is(err, nss.ErrIdentityMismatch) {
+		s.log.Warn("Lock RPC refused: the caller's user name does not resolve back to its uid",
+			append(c.fields(), zap.Error(err))...)
+		return status.Errorf(codes.PermissionDenied,
+			"the account of uid %d is ambiguous in the user database; ask an administrator to check it", c.creds.UID)
+	}
 	if err != nil {
 		return s.toStatus("Lock", fmt.Errorf("look up groups of %s (uid %d): %w", c.user, c.creds.UID, err))
 	}

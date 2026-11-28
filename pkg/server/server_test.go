@@ -91,6 +91,7 @@ const (
 	uidEve     = 1002
 	uidUnknown = 4242
 	uidBroken  = 4343 // user lookup fails
+	uidDup     = 4444 // user name resolves back to another uid
 
 	pidRoot      = 50
 	pidAlice     = 100
@@ -129,6 +130,9 @@ func testIdentity() []Option {
 		WithUserName(func(_ context.Context, uid uint32) (string, error) {
 			if uid == uidBroken {
 				return "", errLookup
+			}
+			if uid == uidDup {
+				return "", fmt.Errorf("%w: secret detail", nss.ErrIdentityMismatch)
 			}
 			if name, ok := users[uid]; ok {
 				return name, nil
@@ -380,6 +384,10 @@ func TestLockAuthorization(t *testing.T) {
 			wantCode: codes.PermissionDenied, wantMsg: "'users' group"},
 		{name: "uid without account", ctx: ctxUnknown, wantCode: codes.PermissionDenied, wantMsg: "uid 4242 has no user account"},
 		{name: "user lookup failure", ctx: ctxBroken, wantCode: codes.Internal},
+		{name: "ambiguous account", ctx: as(uidDup, pidCron), wantCode: codes.PermissionDenied, wantMsg: "ambiguous"},
+		{name: "ambiguous account at group lookup", ctx: ctxAlice, opts: []Option{WithGroups(func(context.Context, uint32) ([]string, error) {
+			return nil, fmt.Errorf("%w: secret detail", nss.ErrIdentityMismatch)
+		})}, wantCode: codes.PermissionDenied, wantMsg: "ambiguous"},
 		{name: "group lookup failure", ctx: ctxAlice, opts: []Option{WithGroups(func(context.Context, uint32) ([]string, error) {
 			return nil, errLookup
 		})}, wantCode: codes.Internal},
