@@ -72,12 +72,15 @@ lint: lint-scripts
 
 lint-scripts:
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck scripts/install.sh scripts/uninstall.sh; \
+		shellcheck scripts/install.sh scripts/uninstall.sh scripts/check-glibc.sh; \
 	else \
 		echo "shellcheck not installed; skipping the shell script lint" >&2; \
 	fi
 
 ## dist: stage a local install tree for `scripts/install.sh --from-dir $(DIST_DIR)`.
+## The PAM module is built against this system's glibc, so it only loads on
+## systems with the same or a newer glibc. Release builds use an older floor
+## (see .github/workflows/goreleaser.yml).
 dist: all
 	rm -rf $(DIST_DIR)
 	mkdir -p $(DIST_DIR)/service $(DIST_DIR)/config $(DIST_DIR)/scripts
@@ -88,6 +91,8 @@ dist: all
 	install -m 0755 scripts/install.sh scripts/uninstall.sh $(DIST_DIR)/scripts/
 	install -m 0644 LICENSE README.md $(DIST_DIR)/
 	@echo "Staged $(DIST_DIR). Install with: sudo $(DIST_DIR)/scripts/install.sh --from-dir $(DIST_DIR)"
+	@echo "Note: pam_locker.so was built against this system's glibc ($$(ldd --version 2>/dev/null | head -n 1 | awk '{ print $$NF }'));"
+	@echo "      it will not load on systems with an older glibc."
 
 clean:
 	rm -rf bin/ build/

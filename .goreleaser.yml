@@ -6,6 +6,9 @@ version: 2
 # libpam headers for each target, which the release workflow does not set up.
 # Other architectures can build from source (`make dist`) and install with
 # `scripts/install.sh --from-dir build/dist`.
+#
+# The release workflow builds in AlmaLinux 8 so the module needs at most
+# glibc 2.28 (see the pam_locker build hook below).
 
 release:
   github:
@@ -59,6 +62,14 @@ builds:
       - "-X 'main.builddate={{.Date}}'"
       - "-X 'main.commit={{.ShortCommit}}'"
       - "-X 'main.branch={{.Tag}}'"
+    # Fail the build if the module needs a newer glibc than the supported
+    # floor (LOCKER_MAX_GLIBC, default 2.28). Releases are built in an
+    # AlmaLinux 8 container for this reason; for a local snapshot on a newer
+    # system, set LOCKER_MAX_GLIBC to that system's glibc version.
+    hooks:
+      post:
+        - cmd: ./scripts/check-glibc.sh "{{ .Path }}"
+          output: true
 
 archives:
   # The archive layout is what `install.sh --from-dir` and `make dist` use:
