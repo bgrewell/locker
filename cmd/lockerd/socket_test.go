@@ -60,7 +60,8 @@ func TestListenSocket(t *testing.T) {
 		wantRetry bool
 	}{
 		{name: "group exists", groupID: found, wantMode: unixsock.GroupMode},
-		{name: "group missing", groupID: missing, wantMode: unixsock.DefaultMode, wantWarn: "GROUP DOES NOT EXIST"},
+		{name: "group missing", groupID: missing, wantMode: unixsock.DefaultMode, wantWarn: "GROUP WAS NOT FOUND",
+			wantRetry: true},
 		{name: "group lookup fails", groupID: broken, wantMode: unixsock.DefaultMode, wantWarn: "CANNOT LOOK UP",
 			wantRetry: true},
 		{

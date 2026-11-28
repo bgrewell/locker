@@ -31,6 +31,10 @@ const (
 	groupRetrySlowDelay    = time.Minute
 )
 
+// groupNotFoundGrace is how long after start-up a "group not found" answer is still retried, because SSSD that is
+// not ready yet also makes getent report a missing group.
+const groupNotFoundGrace = groupRetryFastAttempts * groupRetryFastDelay
+
 // GroupIDFunc returns the ID of the named group, or an error wrapping nss.ErrNotFound if there is no such group.
 type GroupIDFunc func(ctx context.Context, name string) (uint32, error)
 
@@ -51,10 +55,13 @@ type groupRetrier struct {
 	setGroup func(path string, gid int) error
 	delay    func(attempt int) time.Duration
 	log      *zap.Logger
+	now      func() time.Time
+	// notFoundUntil is the time until which a "not found" answer is treated as NSS not being ready yet.
+	notFoundUntil time.Time
 }
 
-// run retries until the group resolves, NSS reports that it does not exist, the socket cannot be changed or ctx
-// ends. It logs once when it gives the socket to the group, and once if it gives up.
+// run retries until the group resolves, NSS reports that it does not exist after notFoundUntil, the socket cannot
+// be changed or ctx ends. It logs once when it gives the socket to the group, and once if it gives up.
 func (r *groupRetrier) run(ctx context.Context) {
 	timer := time.NewTimer(r.delay(0))
 	defer timer.Stop()
@@ -78,7 +85,7 @@ func (r *groupRetrier) run(ctx context.Context) {
 				zap.String("socket", r.path), zap.String("mode", fmt.Sprintf("%04o", unixsock.GroupMode)),
 				zap.Uint32("gid", gid), zap.Int("attempts", attempt+1))
 			return
-		case errors.Is(err, nss.ErrNotFound):
+		case errors.Is(err, nss.ErrNotFound) && !r.now().Before(r.notFoundUntil):
 			r.log.Warn(missingGroupMessage(r.group), zap.String("socket", r.path))
 			return
 		case ctx.Err() != nil:
@@ -100,12 +107,18 @@ func missingGroupMessage(group string) string {
 // listenSocket creates the API socket at path. It is owned by the group named group (looked up with groupID) and
 // has mode 0660, so root and members of that group can connect.
 //
-// If the group does not exist, a prominent warning is logged and the socket keeps mode 0600, so only root can
-// connect. If the lookup fails for another reason (NSS not ready at boot, SSSD down), the socket also starts at
-// 0600 and a warning is logged, and the returned retrier, when run, keeps looking the group up in the background
-// and hands the socket to it once it resolves. lockerd starts either way so that existing locks keep being
-// enforced. The retrier is nil when no retry is needed.
+// If the group cannot be found, the socket starts at mode 0600, so only root can connect, and a warning is logged.
+// The returned retrier, when run, keeps looking the group up in the background and hands the socket to the group
+// once it resolves. A lookup failure (NSS not ready at boot, SSSD down) is retried until lockerd stops. A clean
+// "not found" is retried for groupNotFoundGrace after start-up, since SSSD that is not ready yet answers the same
+// way; after that a "not found" logs a warning and ends the retries. lockerd starts either way so that existing
+// locks keep being enforced. The retrier is nil when the group resolved at once.
 func listenSocket(path, group string, groupID GroupIDFunc, log *zap.Logger) (net.Listener, *groupRetrier, error) {
+	return listenSocketAt(path, group, groupID, log, time.Now)
+}
+
+// listenSocketAt is listenSocket with the clock injected.
+func listenSocketAt(path, group string, groupID GroupIDFunc, log *zap.Logger, now func() time.Time) (net.Listener, *groupRetrier, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), groupLookupTimeout)
 	defer cancel()
 
@@ -118,12 +131,17 @@ func listenSocket(path, group string, groupID GroupIDFunc, log *zap.Logger) (net
 		opts = append(opts, unixsock.WithGroup(int(gid)))
 		mode = unixsock.GroupMode
 	case errors.Is(err, nss.ErrNotFound):
-		log.Warn(missingGroupMessage(group), zap.String("socket", path))
+		log.Warn("THE '"+group+"' GROUP WAS NOT FOUND: only root can use the locker CLI. lockerd checks again for "+
+			groupNotFoundGrace.String()+" in case NSS is not ready yet; otherwise create it with 'groupadd --system "+
+			group+"' and restart lockerd", zap.String("socket", path))
 	default:
 		log.Warn("CANNOT LOOK UP THE '"+group+"' GROUP YET: only root can use the locker CLI until it resolves; "+
 			"lockerd keeps retrying in the background", zap.String("socket", path), zap.Error(err))
+	}
+	if err != nil {
 		retry = &groupRetrier{
 			path: path, group: group, lookup: groupID, setGroup: unixsock.SetGroup, delay: groupRetryDelay, log: log,
+			now: now, notFoundUntil: now().Add(groupNotFoundGrace),
 		}
 	}
 
