@@ -26,8 +26,12 @@ const (
 // field is sanitised when a notice is rendered, so callers may pass untrusted
 // data.
 type LockNoticeData struct {
-	LockedBy      string
-	AllowedUsers  []string
+	// LockedBy is the name of the lock holder.
+	LockedBy string
+	// AllowedUsers may log in while the system is locked. The notices do not currently show them.
+	AllowedUsers []string
+	// AllowedGroups lists groups whose members may log in while the system is locked. The notices do not
+	// currently show them.
 	AllowedGroups []string
 	// UnlockTime is optional; if nil or zero, the auto-unlock time is omitted.
 	UnlockTime *time.Time

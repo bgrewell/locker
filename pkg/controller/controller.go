@@ -51,13 +51,14 @@ type LockController interface {
 	UnlockIf(check UnlockCheck) error
 	// Status returns the current lock status and a copy of the current lockfile, if any.
 	Status() (status lock.LockStatus, lf *lock.LockFile, err error)
-	// Authorize checks whether the caller may change the lock.
+	// Authorize is reserved for a controller-level authorization check. Nothing calls it: the server authorizes
+	// every RPC from the caller's peer credentials before it reaches the controller.
 	Authorize() error
 	// GetUserEmail looks up the email address of a user. It gives up when ctx ends.
 	GetUserEmail(ctx context.Context, username string) (string, error)
 }
 
-// Confirm that StandardLockController implements LockController
+// Confirms that StandardLockController implements LockController.
 var _ LockController = &StandardLockController{}
 
 // StandardLockController is the default implementation of the LockController interface.
@@ -66,7 +67,7 @@ var _ LockController = &StandardLockController{}
 // safe because lock.ReadLockfile never blocks (no symlinks, non-blocking open, regular files only) and reads at most
 // lock.MaxLockfileSize bytes, and writes and removals are single bounded operations on a local file.
 //
-// All lock state is guarded by mu. The system is in one of three states: unlocked (lockfile and corrupt are both
+// The system is in one of three states: unlocked (lockfile and corrupt are both
 // nil), locked (lockfile is set) or held by an unreadable lockfile (corrupt is set). While Started, one directory
 // watcher follows external changes to the lockfile. Each valid lock additionally gets one processing loop,
 // identified by gen and cancelled through cancel.
@@ -306,7 +307,8 @@ func (lc *StandardLockController) Status() (status lock.LockStatus, lf *lock.Loc
 	}
 }
 
-// Authorize checks if the user is authorized to unlock the system.
+// Authorize always returns nil. Callers are authorized by the server from their peer credentials, and the
+// holder check for Unlock is passed to UnlockIf.
 func (lc *StandardLockController) Authorize() error {
 	return nil
 }
