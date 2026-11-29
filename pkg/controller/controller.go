@@ -40,8 +40,8 @@ type LockController interface {
 	// survives a daemon restart. It is idempotent.
 	Stop() error
 	// Lock takes the lock described by lf. It returns an error matching ErrAlreadyLocked if a lock is held in
-	// memory or a lockfile (valid or not) exists on disk. Under fail_open an unreadable or untrusted lockfile is
-	// moved aside instead, as Start does, and does not block the lock.
+	// memory or a lockfile (valid or not) exists on disk. Under fail_open an untrusted lockfile is moved aside
+	// instead and does not block the lock; an unparsable one still does.
 	Lock(lf *lock.LockFile) error
 	// Unlock releases the current lock. It returns ErrNotLocked if no lock is held.
 	Unlock() error
@@ -180,8 +180,8 @@ func (lc *StandardLockController) Stop() error {
 // Lock writes the lockfile to disk and starts the processing loop for it.
 //
 // Before writing, the lockfile on disk is checked as well as the in-memory state, so a lock created outside the
-// controller is adopted and refused rather than overwritten. Under fail_open an unreadable or untrusted lockfile is
-// moved aside, as Start does, and the lock is taken.
+// controller is adopted and refused rather than overwritten. Under fail_open an untrusted lockfile is moved aside
+// and the lock is taken; an unparsable one is held as corrupt and refuses the lock.
 //
 // The lockfile's BootID is always set by the controller from its boot ID source, overriding any value in lf, so
 // session checks can tell a session of this boot from one with the same ID in a later boot. If the boot ID cannot
@@ -300,8 +300,8 @@ func lockFields(lf *lock.LockFile) []zap.Field {
 //
 // While the controller is started and holds no lock in memory, the lockfile on disk is checked first, so a lockfile
 // that appeared while lockerd was running but that the watcher could not adopt (an unreadable or untrusted one, which
-// the PAM module enforces) is reported rather than hidden. Under fail_open such a lockfile is moved aside instead,
-// as Start does, and the system is reported unlocked.
+// the PAM module enforces) is reported rather than hidden. Under fail_open an untrusted lockfile is moved aside
+// instead and the system is reported unlocked.
 func (lc *StandardLockController) Status() (status lock.LockStatus, lf *lock.LockFile, err error) {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
@@ -350,7 +350,8 @@ func (lc *StandardLockController) readLockfile() (*lock.LockFile, error) {
 
 // adoptFromDiskLocked loads a lockfile that exists on disk into an unlocked controller. A valid lockfile becomes the
 // current lock and an unreadable or untrusted one is handled by holdCorruptLocked: the controller enters the corrupt
-// state, or, under fail_open, the file is moved aside. A missing lockfile is not an error. The caller must hold lc.mu.
+// state, or, under fail_open and for an untrusted file, the file is moved aside. A missing lockfile is not an error.
+// The caller must hold lc.mu.
 func (lc *StandardLockController) adoptFromDiskLocked() error {
 	lf, err := lc.readLockfile()
 	switch {
@@ -363,20 +364,25 @@ func (lc *StandardLockController) adoptFromDiskLocked() error {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	case errors.Is(err, lock.ErrCorruptLockfile):
-		return lc.holdCorruptLocked("found an unreadable or untrusted lockfile", err)
+		return lc.holdCorruptLocked("found an unreadable or untrusted lockfile", err, false)
 	default:
 		return fmt.Errorf("read lockfile: %w", err)
 	}
 }
 
 // holdCorruptLocked applies configuration.FailOpen to the unreadable or untrusted lockfile described by readErr and
-// logs the outcome under msg. When FailOpen is false the controller enters the corrupt state and the file is kept,
-// so Status reports UnknownHolder and only root can clear it. When FailOpen is true the file is moved aside to
-// "<path>.corrupt-<timestamp>" and the controller is left unlocked, which matches the PAM module letting everyone
-// in. Any valid lock held in memory is dropped and its processing loop stopped first. If the file cannot be moved
-// aside, the in-memory lock is still dropped, the controller is left unlocked and the error is returned. The caller
-// must hold lc.mu.
-func (lc *StandardLockController) holdCorruptLocked(msg string, readErr error) error {
+// logs the outcome under msg. Any valid lock held in memory is dropped and its processing loop stopped first.
+//
+// The file is moved aside to "<path>.corrupt-<timestamp>" and the controller left unlocked only when FailOpen is
+// true and either atStart is true or readErr is a trust failure (lock.ErrUntrustedLockfile), which matches the PAM
+// module letting everyone in. A lock that is moved aside is gone: it is not restored if the file becomes trusted
+// again. In every other case the controller enters the corrupt state and the file is kept, so Status reports
+// UnknownHolder and only root can clear it; at runtime a parse error keeps the file because it may be mid-write.
+//
+// If the file cannot be moved aside the controller fails closed into the corrupt state and nil is returned, except
+// at start, where the error is returned and the controller stays unlocked so Start fails. The caller must hold
+// lc.mu.
+func (lc *StandardLockController) holdCorruptLocked(msg string, readErr error, atStart bool) error {
 	path := lc.configuration.LockFileLocation
 	if lc.lockfile != nil {
 		lc.lockfile = nil
@@ -384,8 +390,14 @@ func (lc *StandardLockController) holdCorruptLocked(msg string, readErr error) e
 		lc.resetCheckErrs()
 	}
 	lc.corrupt = nil
-	if !lc.configuration.FailOpen {
-		lc.log.Error(msg+"; fail_open is false, so the system stays locked until root unlocks it",
+
+	moveAside := lc.configuration.FailOpen && (atStart || errors.Is(readErr, lock.ErrUntrustedLockfile))
+	if !moveAside {
+		why := "fail_open is false"
+		if lc.configuration.FailOpen {
+			why = "the file is unparsable and may be mid-write"
+		}
+		lc.log.Error(msg+"; "+why+", so the system stays locked until root unlocks it",
 			zap.String("lockfile", path), zap.Error(readErr))
 		lc.corrupt = readErr
 		return nil
@@ -398,8 +410,13 @@ func (lc *StandardLockController) holdCorruptLocked(msg string, readErr error) e
 		return nil
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
-	default:
+	case atStart:
 		return fmt.Errorf("move corrupt lockfile aside: %w (read error: %v)", err, readErr)
+	default:
+		lc.log.Error(msg+"; fail_open is true but moving it aside failed, so the system stays locked until root "+
+			"unlocks it", zap.String("lockfile", path), zap.Error(readErr), zap.NamedError("move_error", err))
+		lc.corrupt = readErr
+		return nil
 	}
 }
 
@@ -428,7 +445,7 @@ func (lc *StandardLockController) restoreLocked() error {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	case errors.Is(err, lock.ErrCorruptLockfile):
-		return lc.holdCorruptLocked("lockfile is unreadable or untrusted at startup", err)
+		return lc.holdCorruptLocked("lockfile is unreadable or untrusted at startup", err, true)
 	default:
 		return fmt.Errorf("restore lockfile: %w", err)
 	}
@@ -667,9 +684,8 @@ func (lc *StandardLockController) newWatcher() (*fsnotify.Watcher, error) {
 	return watcher, nil
 }
 
-// watchLockfile follows external changes to the lockfile until ctx is cancelled. A created or rewritten lockfile is
-// adopted or reloaded, a lockfile whose mode or owner changed is checked again (see handleAttribChanged), and a
-// removed lockfile is treated as an unlock. Events for other files in the directory are ignored.
+// watchLockfile follows external changes to the lockfile until ctx is cancelled, passing each event to
+// dispatchEvent.
 func (lc *StandardLockController) watchLockfile(ctx context.Context, watcher *fsnotify.Watcher) {
 	defer lc.wg.Done()
 	defer func() {
@@ -678,7 +694,6 @@ func (lc *StandardLockController) watchLockfile(ctx context.Context, watcher *fs
 		}
 	}()
 
-	target := filepath.Clean(lc.configuration.LockFileLocation)
 	for {
 		select {
 		case <-ctx.Done():
@@ -687,22 +702,36 @@ func (lc *StandardLockController) watchLockfile(ctx context.Context, watcher *fs
 			if !ok {
 				return
 			}
-			if filepath.Clean(event.Name) != target {
-				continue
-			}
-			switch {
-			case event.Has(fsnotify.Create) || event.Has(fsnotify.Write):
-				lc.handleChanged()
-			case event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename):
-				lc.handleRemoved()
-			case event.Has(fsnotify.Chmod):
-				lc.handleAttribChanged()
-			}
+			lc.dispatchEvent(event)
 		case err, ok := <-watcher.Errors:
 			if !ok {
 				return
 			}
 			lc.log.Warn("lockfile watcher error", zap.Error(err))
+		}
+	}
+}
+
+// dispatchEvent acts on one event from the directory watcher. A created or rewritten lockfile is adopted or
+// reloaded (see handleChanged), a lockfile whose mode or owner changed is checked again (see handleAttribChanged),
+// and a removed lockfile is treated as an unlock. A mode or owner change of the watched directory itself is checked
+// like one of the lockfile, because the trust checks cover the directory too. Events for other files in the
+// directory are ignored.
+func (lc *StandardLockController) dispatchEvent(event fsnotify.Event) {
+	target := filepath.Clean(lc.configuration.LockFileLocation)
+	switch filepath.Clean(event.Name) {
+	case target:
+		switch {
+		case event.Has(fsnotify.Create) || event.Has(fsnotify.Write):
+			lc.handleChanged()
+		case event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename):
+			lc.handleRemoved()
+		case event.Has(fsnotify.Chmod):
+			lc.handleAttribChanged()
+		}
+	case filepath.Dir(target):
+		if event.Has(fsnotify.Chmod) {
+			lc.handleAttribChanged()
 		}
 	}
 }
@@ -720,8 +749,14 @@ func (lc *StandardLockController) handleChanged() {
 
 	path := lc.configuration.LockFileLocation
 	lf, err := lc.readLockfile()
+	if errors.Is(err, lock.ErrUntrustedLockfile) {
+		// A replaced file that fails the trust checks (for example written with mode 0664) is untrusted whatever its
+		// content, so it is handled like a mode change rather than as a possible partial write.
+		lc.untrustedLocked("changed lockfile is not trusted", err)
+		return
+	}
 	if err != nil {
-		// A missing file is reported separately by a remove event, and an unreadable one may be mid-write by an
+		// A missing file is reported separately by a remove event, and an unparsable one may be mid-write by an
 		// external tool, so the current state is kept. Lock still refuses while the file exists.
 		if !errors.Is(err, fs.ErrNotExist) {
 			lc.log.Warn("failed to read changed lockfile; keeping current state",
@@ -745,12 +780,13 @@ func (lc *StandardLockController) handleChanged() {
 	lc.log.Info("lockfile modified externally; reloaded", zap.String("lockfile", path), zap.String("user", lf.User))
 }
 
-// handleAttribChanged brings the in-memory state in line with a lockfile whose attributes (mode, owner or
-// timestamps) changed on disk. The file is read again through the trust checks while holding lc.mu:
+// handleAttribChanged brings the in-memory state in line with a lockfile, or lockfile directory, whose attributes
+// (mode, owner or timestamps) changed on disk. The file is read again through the trust checks while holding lc.mu:
 //   - a lockfile that is no longer trusted (for example made group-writable) while the controller holds a valid
-//     lock, or none, is handled by holdCorruptLocked, so lockerd agrees with the PAM module;
+//     lock, or none, is handled by untrustedLocked, so lockerd reports what the PAM module enforces;
 //   - a trusted, valid lockfile while the controller is in the corrupt state is adopted as that lock;
-//   - a change that leaves the trust decision as it was, such as a touch, changes nothing.
+//   - a change that leaves the trust decision as it was, such as a touch, changes nothing;
+//   - an unparsable lockfile keeps the current state, as in handleChanged, since it may be mid-write.
 func (lc *StandardLockController) handleAttribChanged() {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
@@ -779,19 +815,26 @@ func (lc *StandardLockController) handleAttribChanged() {
 		lc.startLoopsLocked()
 	case errors.Is(err, fs.ErrNotExist):
 		// A missing file is reported separately by a remove event.
+	case errors.Is(err, lock.ErrUntrustedLockfile):
+		lc.untrustedLocked("lockfile is no longer trusted after an attribute change", err)
 	case errors.Is(err, lock.ErrCorruptLockfile):
-		if lc.corrupt != nil {
-			// Already held as corrupt; the trust decision did not change.
-			return
-		}
-		if herr := lc.holdCorruptLocked("lockfile is no longer trusted after an attribute change", err); herr != nil {
-			lc.log.Error("failed to move the untrusted lockfile aside; the system stays locked until root unlocks it",
-				zap.String("lockfile", path), zap.Error(herr))
-			lc.corrupt = err
-		}
+		// Unparsable: already held as corrupt if it was adopted that way, otherwise possibly mid-write.
 	default:
 		lc.log.Warn("failed to read lockfile after an attribute change; keeping current state",
 			zap.String("lockfile", path), zap.Error(err))
+	}
+}
+
+// untrustedLocked handles a lockfile found to fail the trust checks by a watcher event: unless the controller is
+// already in the corrupt state, holdCorruptLocked applies fail_open to it. The caller must hold lc.mu.
+func (lc *StandardLockController) untrustedLocked(msg string, readErr error) {
+	if lc.corrupt != nil {
+		// Already held as corrupt; the trust decision did not change.
+		return
+	}
+	if err := lc.holdCorruptLocked(msg, readErr, false); err != nil {
+		// Not expected outside Start, where a failed move aside falls back to the corrupt state.
+		lc.log.Error("failed to handle untrusted lockfile", zap.Error(err))
 	}
 }
 
