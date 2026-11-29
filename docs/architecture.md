@@ -119,7 +119,8 @@ server.Lock (pkg/server/server.go)
   ▼
 controller.Lock (pkg/controller/controller.go), under lc.mu
   │12. if memory says unlocked, re-reads the lockfile: a valid file is adopted, an unreadable
-  │    one marks the system held by a corrupt lockfile; either way the request is refused
+  │    or untrusted one marks the system held by a corrupt lockfile; either way the request is
+  │    refused (under fail_open an untrusted file is moved aside instead)
   │13. refuses with AlreadyLockedError (FailedPrecondition) if a lock is held
   │14. stamps BootID, writes the lockfile atomically, starts the processing loop
   ▼
@@ -151,7 +152,7 @@ sshd → PAM session phase → pam_sm_open_session
   `controller.UnlockIf` with a check that allows root, or the holder by uid. The
   check runs while the controller holds its mutex, so the lock it approves is
   the lock that is removed. The lockfile is deleted; an unreadable one is moved
-  aside to `<path>.corrupt-<timestamp>` instead.
+  aside to `<path>.corrupt-<timestamp>` instead, and only root may do that.
 - **Automatically** → the processing loop (`process`, every
   `DefaultPollInterval`, one second) evaluates `unlockReason`: unlock time
   reached, idle time exceeded (`SessionChecker.IdleSince`), session ended
@@ -159,12 +160,64 @@ sshd → PAM session phase → pam_sm_open_session
 - **By hand** → deleting the lockfile is seen by the directory watcher and
   treated as an unlock.
 
+### Following the lockfile on disk
+
+The PAM module reads the lockfile itself, so `lockerd` tries to keep its
+in-memory state in line with the file on disk. A directory watcher
+(`watchLockfile` and `dispatchEvent`, fsnotify on the lockfile's directory)
+acts on events for the lockfile and on mode changes of the directory itself;
+events for other files in the directory are ignored:
+
+- **Created or written** → a valid lockfile is adopted (or, if it differs from
+  the current lock, reloaded). A file that fails the trust checks, such as one
+  put in place with `install -m664`, `mv` or a umask-002 write, is handled like
+  a mode change (below). An unparsable one is left alone, since an external
+  tool may still be writing it.
+- **Removed or renamed away** → treated as an unlock.
+- **Mode, owner or timestamps of the lockfile or its directory changed**
+  (`fsnotify.Chmod`) → the file is read again through the trust checks, which
+  cover the directory too. A held lock whose file (or directory) is no longer
+  trusted, for example after `chmod g+w`, becomes corrupt: its processing loop
+  stops, `Status` reports holder `unknown` (uid -1) and only root can unlock,
+  which is what the PAM module enforces. A corrupt lock whose file becomes
+  trusted and valid again (`chmod g-w`) is adopted as that lock. A change that
+  leaves the trust decision as it was, such as a `touch`, changes nothing.
+
+`Status` and `UnlockIf` also adopt a lockfile that appeared on disk while the
+controller was started and unlocked, including an unreadable or untrusted one
+the watcher did not adopt. So `locker status` reports such a file as held by
+`unknown` instead of hiding it, and `root` can clear it with `locker unlock`.
+
+`holdCorruptLocked` applies `fail_open` wherever the controller meets an
+unreadable or untrusted lockfile: on `Start`, on adoption by `Lock`, `Status`
+or `UnlockIf`, and on watcher events.
+
+- With `false` the file is kept and the system is held as corrupt.
+- With `true`, a file that fails the trust checks is moved aside to
+  `<path>.corrupt-<timestamp>` and the system is unlocked, matching the PAM
+  module, which lets everyone in. A lock moved aside is gone: it is not
+  restored if the file would have become trusted again. While running, an
+  unparsable file is not moved aside, because it may be mid-write; it is held
+  as corrupt, so `lockerd` reports a lock that PAM does not enforce until root
+  clears it. On `Start` an unparsable file is moved aside too.
+- If moving the file aside fails while running, the system is held as corrupt
+  (fails closed). On `Start` the error is returned and the daemon does not
+  start.
+
+Limits: the watcher sees only what inotify reports for the directory it
+watches. A change to the trust of a directory further up the path, or a
+change made while the watcher could not be started (it logs a warning), is
+not noticed until the next event, `Lock`, `Status` adoption or restart. The
+PAM module checks on every login, so it always enforces the current state of
+the file even when `lockerd` has not caught up.
+
 ### Restarts
 
 On `Start`, the controller ensures the lockfile directory exists and is
 trusted, then restores the lockfile: an expired lock is removed at once, a live
-one gets its processing loop back, and an unreadable one follows `fail_open`
-(moved aside and unlocked when `true`, held as "corrupt" when `false`). `Stop`
+one gets its processing loop back, and an unreadable or untrusted one follows
+`fail_open` (moved aside and unlocked when `true`, held as "corrupt" when
+`false`). `Stop`
 stops every goroutine but leaves the lockfile on disk, so the next start
 restores it. fx starts the controller before the gRPC server and stops it after.
 

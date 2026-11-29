@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
@@ -866,6 +869,27 @@ func TestEmail(t *testing.T) {
 				t.Errorf("Email() = %q/%v, want %q", resp.GetEmail(), resp.GetFound(), tt.wantEmail)
 			}
 		})
+	}
+}
+
+// TestEmailLookupFailureLogsWarning checks that a failed email lookup is logged as a warning, not an error: it only
+// costs the lock its contact address.
+func TestEmailLookupFailureLogsWarning(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ctrl := &fakeController{emailErr: errors.New("dbus-send timed out")}
+	srv := NewLockerServiceServer(ctrl, zap.New(core), testIdentity()...).(*LockerServiceServerImpl)
+
+	_, err := srv.Email(ctxAlice, &locker.EmailRequest{})
+	checkCode(t, "Email", err, codes.Internal, "")
+	if n := logs.FilterLevelExact(zapcore.ErrorLevel).Len(); n != 0 {
+		t.Errorf("logged %d errors, want none", n)
+	}
+	warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessage("email lookup failed")
+	if warns.Len() != 1 {
+		t.Fatalf("logged %d \"email lookup failed\" warnings, want 1", warns.Len())
+	}
+	if got := warns.All()[0].ContextMap()["error"]; got != "dbus-send timed out" {
+		t.Errorf("warning error field = %v, want the lookup error", got)
 	}
 }
 

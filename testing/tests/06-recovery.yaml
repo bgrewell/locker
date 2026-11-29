@@ -345,6 +345,29 @@
     timeout: 60
     evaluate: { exit_code: 255, contains: "lock state could not be verified" }
 
+# lockerd follows the chmod (#42), so it agrees with PAM: the holder is no
+# longer known and only root may clear the lock.
+- name: "recovery: tampered lockfile: status reports an unknown holder"
+  node: target
+  type: execute
+  retry: { timeout: 20, interval: 1 }
+  options:
+    command: "locker status --json"
+    evaluate:
+      exit_code: 1
+      json_path: { path: "user", equals: "unknown" }
+
+# alice cannot log in while the lockfile is unverifiable, so she runs the
+# client through setpriv, which skips PAM.
+- name: "recovery: tampered lockfile: alice, the holder, cannot unlock it: exit 5"
+  node: target
+  type: execute
+  options:
+    command: "setpriv --reuid=alice --regid=alice --init-groups locker unlock 2>&1; rc=$?; test -e /var/lib/locker/locker.lock && exit $rc"
+    evaluate:
+      exit_code: 5
+      contains: "only root can clear it"
+
 - name: "recovery: tampered lockfile: root locker unlock clears it"
   node: target
   type: execute

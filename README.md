@@ -533,7 +533,10 @@ unknown holder: `state` is `"locked"`, `user` is `"unknown"`, `uid` is `-1`,
 and `reason` is the fixed text
 `lockfile is unreadable; run 'locker unlock' as root to clear it`. The text
 output shows `Held by:  unknown (uid -1)` with the same reason, and the exit
-code is 1. The underlying error is only in the `lockerd` log.
+code is 1. The underlying error is only in the `lockerd` log. This also
+applies to a held lock whose file is made group-writable or re-owned after it
+was written, or whose directory is: `lockerd` follows the change of the
+lockfile or its directory, and only root can clear it.
 
 `lockerd` always reports one of the two states above. The CLI only prints
 `"state": "unknown"` (and `The lock state is unknown; check the lockerd log.`,
@@ -711,7 +714,7 @@ file keep their defaults.
 |---|---|---|---|
 | `lock_file_location` | `/var/lib/locker/locker.lock` | both | Absolute path of the lockfile. `/var/lib` survives reboots, so a lock does too (unlike `/var/lock`, a tmpfs on most distributions). The systemd unit only lets `lockerd` write to `/var/lib/locker` and `/run/locker`; a lockfile elsewhere needs a `ReadWritePaths=` drop-in. |
 | `log_level` | `info` | lockerd | `lockerd` log level: `debug`, `info`, `warn` or `error`. |
-| `fail_open` | `false` | both | What happens when the lockfile exists but cannot be read or is not trusted. `false`: the system stays locked for everyone except root and the bypass users and groups, `lockerd` reports the lock as held by `unknown`, and `root` clears it with `locker unlock`. `true`: everyone may log in, and `lockerd` moves the bad file aside (`<path>.corrupt-<timestamp>`) when it starts. |
+| `fail_open` | `false` | both | What happens when the lockfile exists but cannot be read or is not trusted. `false`: the system stays locked for everyone except root and the bypass users and groups, `lockerd` reports the lock as held by `unknown`, and `root` clears it with `locker unlock`. `true`: everyone may log in, and `lockerd` moves the bad file aside (`<path>.corrupt-<timestamp>`) when it starts, and an untrusted one when it finds it while running (a lock moved aside is not restored; an unparsable file found while running is held as `unknown` until root clears it, since it may be mid-write). |
 | `socket_path` | `/run/locker/lockerd.sock` | lockerd | Absolute path of the unix socket `lockerd` listens on, owned by `root:locker` with mode `0660` (`0600` while the `locker` group cannot be found). The CLI always connects to `/run/locker/lockerd.sock` (or `LOCKER_SOCKET`), and the systemd unit only makes `/run/locker` writable, so change this only for testing. A stale socket left at the path is replaced; any other file there stops `lockerd` from starting. |
 | `bypass_users` | `[root]` | PAM | Users who may always log in. `root` is always allowed whatever this list says, even if it is empty or null. |
 | `bypass_groups` | `[sudo, admin, wheel]` | PAM | Groups whose members may always log in, so by default every `sudo`, `admin` and `wheel` member can log in during a lock. Groups that do not exist are ignored, so the default covers Debian and Ubuntu (`sudo`, `admin`) and the RHEL family (`wheel`). |
