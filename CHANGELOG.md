@@ -4,7 +4,7 @@ All notable changes to Locker are listed here. Versions follow
 `vMAJOR.MINOR.PATCH`; see [docs/release.md](docs/release.md) for how releases
 are made.
 
-## Unreleased (r1)
+## v1.0.0 (2026-11-28)
 
 Nearly every part of Locker was reworked since v0.1.1: how the daemon is
 reached and who may use it, how the lock is stored and enforced, the CLI, the
