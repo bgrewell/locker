@@ -103,8 +103,7 @@ releases are needed):
 2. **Update the quick-install script.** `https://bgrewell.github.io/locker/install.sh`
    is served by GitHub Pages from the `gh-pages` branch, which holds a copy of
    `scripts/install.sh` as `install.sh`. It is not updated automatically. When
-   `scripts/install.sh` changed since the last release (and for the first r1
-   release, whose layout the old script cannot install), copy it from the tag:
+   `scripts/install.sh` changed since the last release, copy it from the tag:
 
        git fetch origin
        git switch gh-pages
@@ -121,19 +120,3 @@ releases are needed):
 3. **Test an install** on a clean machine or container of the oldest supported
    distribution (for example Debian 10 or AlmaLinux 8) with the quick install,
    keeping a root shell open, and confirm that a new SSH login still works.
-
-## Repository visibility
-
-The repository is private until the r1 release and becomes public with it.
-While it is private:
-
-- anonymous `curl` requests for release assets and for the
-  `releases/latest` redirect fail, so the quick install (`install.sh` without
-  `--version`, or with it) cannot download anything; install with
-  `install.sh --from-dir` from a `make dist` tree or a manually downloaded
-  archive instead;
-- the GitHub Pages site may not be published, depending on the account's plan.
-
-After r1 is published, make the repository public, then repeat the checks in
-[After the release](#after-the-release) anonymously (without `gh` credentials)
-to confirm that the quick install works for everyone.

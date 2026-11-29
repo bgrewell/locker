@@ -189,4 +189,4 @@ before upgrading, and see [Upgrading from v0.1.x](README.md#upgrading-from-v01x)
 
 ## v0.1.1
 
-Last release before the r1 rework.
+Last release before the v1.0.0 rework.

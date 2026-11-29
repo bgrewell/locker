@@ -158,15 +158,6 @@ systems, build [from source](#from-source).
 
 ### Quick install
 
-> **Until the r1 release is published, install [from source](#from-source).**
-> The quick install and the verified install below need a release built with
-> the current layout (`locker_<version>_linux_amd64.tar.gz` plus
-> `checksums.txt`), and until r1 the quick-install URL still serves the old
-> v0.1.x installer, which cannot install this version. Do not run the commands
-> below before then.
-
-From the r1 release onward:
-
     curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash
 
 To install a specific release instead of the latest one:
@@ -174,8 +165,6 @@ To install a specific release instead of the latest one:
     curl -fsSL https://bgrewell.github.io/locker/install.sh | sudo bash -s -- --version v1.0.0
 
 ### Verified install
-
-Available from the r1 release onward, like the quick install.
 
 The installer checks the release archive against the release's `checksums.txt`
 (SHA-256) before it installs anything. `checksums.txt` comes from the same place
