@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -107,6 +108,9 @@ func TestGetUserEmailRejectsEarly(t *testing.T) {
 		{name: "invalid user", ctx: context.Background(), user: "a b", anyErr: true},
 		{name: "option-like user", ctx: context.Background(), user: "--help", anyErr: true},
 		{name: "empty user", ctx: context.Background(), user: "", anyErr: true},
+		{name: "leading hyphen", ctx: context.Background(), user: "-x", anyErr: true},
+		{name: "slash", ctx: context.Background(), user: "a/b", anyErr: true},
+		{name: "quote", ctx: context.Background(), user: `a"b`, anyErr: true},
 		{name: "canceled context", ctx: canceled, user: "alice", wantErr: context.Canceled},
 		{name: "expired context", ctx: expired, user: "alice", wantErr: context.DeadlineExceeded},
 	}
@@ -137,6 +141,38 @@ func TestGetUserEmailRejectsEarly(t *testing.T) {
 			}
 			if d := time.Since(start); d > time.Second {
 				t.Errorf("GetUserEmail() took %v, want it to return at once", d)
+			}
+		})
+	}
+}
+
+// TestGetUserEmailAcceptsSSSDNames checks that dotted and domain-qualified names reach dbus-send, always as a
+// "string:" argument.
+func TestGetUserEmailAcceptsSSSDNames(t *testing.T) {
+	tests := []struct {
+		name string
+		user string
+	}{
+		{name: "plain", user: "alice"},
+		{name: "dotted", user: "john.doe"},
+		{name: "domain qualified", user: "john.doe@example.com"},
+		{name: "hyphen inside", user: "a-b_c"},
+		{name: "leading dot", user: ".svc"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lc := newStandardLockController(&config.Configuration{}, nil)
+			var gotArgs []string
+			lc.runCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				gotArgs = args
+				return []byte(`   string "someone@example.com"` + "\n"), nil
+			}
+			got, err := lc.GetUserEmail(context.Background(), tt.user)
+			if err != nil || got != "someone@example.com" {
+				t.Fatalf("GetUserEmail(%q) = %q, %v; want the address", tt.user, got, err)
+			}
+			if !slices.Contains(gotArgs, "string:"+tt.user) {
+				t.Errorf("dbus-send args = %q, want %q", gotArgs, "string:"+tt.user)
 			}
 		})
 	}

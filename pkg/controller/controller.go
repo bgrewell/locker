@@ -885,9 +885,10 @@ func cloneLockfile(lf *lock.LockFile) *lock.LockFile {
 // EmailTimeout bounds each email lookup.
 const EmailTimeout = 5 * time.Second
 
-// validEmailUser matches the user names GetUserEmail passes to dbus-send: letters, digits, underscores and
-// hyphens, not starting with a hyphen.
-var validEmailUser = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
+// validEmailUser matches the user names GetUserEmail passes to dbus-send: letters, digits, dots, underscores, "@"
+// and hyphens, not starting with a hyphen, so that dotted and domain-qualified SSSD names (john.doe,
+// john.doe@example.com) are looked up. The name is passed with a "string:" prefix, so it is never an option.
+var validEmailUser = regexp.MustCompile(`^[A-Za-z0-9._@][A-Za-z0-9._@-]*$`)
 
 // infoPipeMissingMarkers are fragments of the dbus-send output that mean the SSSD InfoPipe service is not
 // available on this host, which is the normal case wherever SSSD (or its InfoPipe responder) is not installed.
