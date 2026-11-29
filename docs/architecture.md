@@ -120,7 +120,7 @@ server.Lock (pkg/server/server.go)
 controller.Lock (pkg/controller/controller.go), under lc.mu
   │12. if memory says unlocked, re-reads the lockfile: a valid file is adopted, an unreadable
   │    or untrusted one marks the system held by a corrupt lockfile; either way the request is
-  │    refused (under fail_open an unreadable or untrusted file is moved aside instead)
+  │    refused (under fail_open an untrusted file is moved aside instead)
   │13. refuses with AlreadyLockedError (FailedPrecondition) if a lock is held
   │14. stamps BootID, writes the lockfile atomically, starts the processing loop
   ▼
@@ -162,33 +162,54 @@ sshd → PAM session phase → pam_sm_open_session
 
 ### Following the lockfile on disk
 
-The PAM module reads the lockfile itself, so `lockerd` keeps its in-memory state
-in line with the file on disk. A directory watcher (`watchLockfile`, fsnotify on
-the lockfile's directory) acts only on events for the lockfile itself:
+The PAM module reads the lockfile itself, so `lockerd` tries to keep its
+in-memory state in line with the file on disk. A directory watcher
+(`watchLockfile` and `dispatchEvent`, fsnotify on the lockfile's directory)
+acts on events for the lockfile and on mode changes of the directory itself;
+events for other files in the directory are ignored:
 
 - **Created or written** → a valid lockfile is adopted (or, if it differs from
-  the current lock, reloaded). An unreadable one is left alone, since an
-  external tool may still be writing it.
+  the current lock, reloaded). A file that fails the trust checks, such as one
+  put in place with `install -m664`, `mv` or a umask-002 write, is handled like
+  a mode change (below). An unparsable one is left alone, since an external
+  tool may still be writing it.
 - **Removed or renamed away** → treated as an unlock.
-- **Mode, owner or timestamps changed** (`fsnotify.Chmod`) → the file is read
-  again through the trust checks. A held lock whose file is no longer trusted
-  (for example after `chmod g+w`) becomes corrupt: its processing loop stops,
-  `Status` reports holder `unknown` (uid -1) and only root can unlock, exactly
-  what the PAM module enforces. A corrupt lock whose file becomes trusted and
-  valid again (`chmod g-w`) is adopted as that lock. A change that leaves the
-  trust decision as it was, such as a `touch`, changes nothing.
+- **Mode, owner or timestamps of the lockfile or its directory changed**
+  (`fsnotify.Chmod`) → the file is read again through the trust checks, which
+  cover the directory too. A held lock whose file (or directory) is no longer
+  trusted, for example after `chmod g+w`, becomes corrupt: its processing loop
+  stops, `Status` reports holder `unknown` (uid -1) and only root can unlock,
+  which is what the PAM module enforces. A corrupt lock whose file becomes
+  trusted and valid again (`chmod g-w`) is adopted as that lock. A change that
+  leaves the trust decision as it was, such as a `touch`, changes nothing.
 
 `Status` and `UnlockIf` also adopt a lockfile that appeared on disk while the
 controller was started and unlocked, including an unreadable or untrusted one
-the watcher would not adopt. So `locker status` reports such a file as held by
+the watcher did not adopt. So `locker status` reports such a file as held by
 `unknown` instead of hiding it, and `root` can clear it with `locker unlock`.
 
-Wherever the controller meets an unreadable or untrusted lockfile (on `Start`,
-on adoption by `Lock`, `Status` or `UnlockIf`, or after a mode change) it
-applies `fail_open` in the same way (`holdCorruptLocked`): with `false` the file
-is kept and the system is held as corrupt; with `true` the file is moved aside
-to `<path>.corrupt-<timestamp>` and the system is unlocked, matching the PAM
-module, which lets everyone in.
+`holdCorruptLocked` applies `fail_open` wherever the controller meets an
+unreadable or untrusted lockfile: on `Start`, on adoption by `Lock`, `Status`
+or `UnlockIf`, and on watcher events.
+
+- With `false` the file is kept and the system is held as corrupt.
+- With `true`, a file that fails the trust checks is moved aside to
+  `<path>.corrupt-<timestamp>` and the system is unlocked, matching the PAM
+  module, which lets everyone in. A lock moved aside is gone: it is not
+  restored if the file would have become trusted again. While running, an
+  unparsable file is not moved aside, because it may be mid-write; it is held
+  as corrupt, so `lockerd` reports a lock that PAM does not enforce until root
+  clears it. On `Start` an unparsable file is moved aside too.
+- If moving the file aside fails while running, the system is held as corrupt
+  (fails closed). On `Start` the error is returned and the daemon does not
+  start.
+
+Limits: the watcher sees only what inotify reports for the directory it
+watches. A change to the trust of a directory further up the path, or a
+change made while the watcher could not be started (it logs a warning), is
+not noticed until the next event, `Lock`, `Status` adoption or restart. The
+PAM module checks on every login, so it always enforces the current state of
+the file even when `lockerd` has not caught up.
 
 ### Restarts
 

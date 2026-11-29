@@ -154,10 +154,12 @@ before upgrading, and see [Upgrading from v0.1.x](README.md#upgrading-from-v01x)
 - `lockerd` ignored a change of the lockfile's mode or owner: a held lock whose
   file was made group-writable stayed held by its owner in `locker status`
   while the PAM module already treated it as unverifiable. `lockerd` now reads
-  the file again after such a change, holds the lock as corrupt (holder
-  `unknown`, only `root` can unlock) and adopts it again once it is trusted.
-  Under `fail_open: true` an untrusted lockfile met while running is moved
-  aside, as it already was on start. (#42)
+  the file again after a mode or owner change of the lockfile or its
+  directory, or when it is replaced by an untrusted file, holds the lock as
+  corrupt (holder `unknown`, only `root` can unlock) and adopts it again once
+  it is trusted. Under `fail_open: true` an untrusted lockfile met while
+  running is moved aside, as on start; an unparsable one is held as corrupt.
+  (#42)
 - `lockerd` logged an error on every `locker lock` on hosts without SSSD's
   InfoPipe. A missing InfoPipe service (or `dbus-send`) and a user without a
   mail attribute now mean "no email" and are logged at debug level; real
